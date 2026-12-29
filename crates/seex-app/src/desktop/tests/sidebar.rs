@@ -709,6 +709,17 @@ fn run_limit_disables_runs_beyond_the_limit_and_keeps_project_actions_atomic(
             let snapshot = viewer.session_snapshot(cx);
             assert_eq!(snapshot.views.active().runs.len(), 17);
             assert_eq!(snapshot.active_catalog_run_count(), 16);
+            assert_eq!(snapshot.requestable_runs(), runs[..16]);
+
+            // Restored documents can retain more Runs than one live request allows.
+            let mut restored = (*snapshot).clone();
+            restored
+                .views
+                .active_mut()
+                .runs
+                .extend_from_slice(&runs[16..]);
+            assert_eq!(restored.requestable_runs(), runs[..16]);
+            assert_eq!(restored.views.active().runs.len(), runs.len() + 1);
         })
         .expect("viewer should remain open");
     window
@@ -1301,6 +1312,48 @@ fn run_organization_reuses_every_loaded_metric_snapshot(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn metric_picker_follows_pins_baselines_and_deselection_in_one_source(cx: &mut TestAppContext) {
+    let (root, project, first) = fixture_with_metric("loss");
+    let writer = seex::Client::builder(root.path()).open().unwrap();
+    let other = writer
+        .start_run(seex::RunOptions::new(project.as_str()).id("trial"))
+        .unwrap();
+    other.log([("accuracy", 0.9)]).unwrap();
+    other.finish().unwrap();
+    writer.shutdown().unwrap();
+    cx.executor().allow_parking();
+    let (window, mut cx) = open_viewer_with_configured_source(cx, root.path().to_owned());
+    wait_for_viewer(window, &cx, source_catalog_loaded);
+    let pinned = RunRef::new(test_source_id(), project.clone(), first);
+    let baseline = RunRef::new(test_source_id(), project, other.run_id().clone());
+    let keys = |expected: &'static [&'static str]| {
+        move |viewer: &ViewerApp, cx: &App| {
+            viewer
+                .available_metric_keys(cx)
+                .iter()
+                .map(MetricKey::as_str)
+                .eq(expected.iter().copied())
+        }
+    };
+    window
+        .update(&mut cx, |viewer, _, cx| {
+            viewer.toggle_pinned_run(pinned.clone(), cx)
+        })
+        .unwrap();
+    wait_for_viewer(window, &cx, keys(&["loss"]));
+    window
+        .update(&mut cx, |viewer, _, cx| {
+            viewer.set_run_baseline(baseline, cx)
+        })
+        .unwrap();
+    wait_for_viewer(window, &cx, keys(&["accuracy", "loss"]));
+    window
+        .update(&mut cx, |viewer, _, cx| viewer.toggle_run(pinned, cx))
+        .unwrap();
+    wait_for_viewer(window, &cx, keys(&["accuracy"]));
+}
+
+#[gpui::test]
 fn metric_sidebar_rows_align_with_independent_chart_tracks(cx: &mut TestAppContext) {
     let (root, project_id, first_run_id) = fixture_with_complete_runs(2, 2);
     cx.executor().allow_parking();
@@ -1400,7 +1453,7 @@ fn metric_sidebar_rows_align_with_independent_chart_tracks(cx: &mut TestAppConte
         })
         .expect("viewer should remain open");
     cx.run_until_parked();
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         let previews_ready = viewer
             .session_snapshot(cx)
             .views

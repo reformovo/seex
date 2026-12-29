@@ -5,7 +5,7 @@
 pub enum CatalogBackend {
     #[default]
     Sqlite,
-    /// Legacy test/storage adapter. Public configuration rejects this backend.
+    /// Legacy selector retained so existing callers receive a configuration error.
     DuckDb,
 }
 

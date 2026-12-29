@@ -1,5 +1,3 @@
-use std::time::Instant;
-
 use seex::AlignmentAxis;
 use seex::{EvidenceCompleteness, Run, RunStatus};
 use seex_plot::{AxisRange, DataPoint, Series, SeriesId};
@@ -24,7 +22,6 @@ fn populated_curve_snapshot(run_ref: RunRef, viewport: seex::AlignmentViewport) 
     .expect("series should be valid");
     CurveSnapshot {
         viewport,
-        point_budget: 2,
         real_range: Some(viewport),
         series: vec![CurveSeriesSnapshot {
             run: Run {
@@ -49,7 +46,6 @@ fn populated_curve_snapshot(run_ref: RunRef, viewport: seex::AlignmentViewport) 
 fn panel_completion(
     panel_id: &MetricPanelId,
     generation: Generation,
-    mode: PanelReadMode,
     requested_runs: Vec<RunRef>,
     curves: Option<CurveSnapshot>,
     source_errors: Vec<SourceReadFailure>,
@@ -59,7 +55,6 @@ fn panel_completion(
             view_id: AnalysisViewId::from_string("view-1"),
             panel_id: panel_id.clone(),
             generation,
-            mode,
         },
         requested_runs,
         curves,
@@ -80,16 +75,16 @@ fn closing_the_last_view_creates_a_new_empty_view() {
 }
 
 #[test]
-fn batch_metric_selection_preserves_order_deduplicates_and_selects_last() {
+fn reselecting_a_metric_focuses_its_existing_panel_without_reordering() {
     let mut views = AnalysisViews::default();
-    let selected = views.select_active_metrics([
-        MetricKey::from_string("loss"),
-        MetricKey::from_string("accuracy"),
-        MetricKey::from_string("loss"),
-    ]);
+    let loss = views.select_active_metric(MetricKey::from_string("loss"));
+    views.select_active_metric(MetricKey::from_string("accuracy"));
+    assert_eq!(
+        views.select_active_metric(MetricKey::from_string("loss")),
+        loss
+    );
     assert_eq!(views.active().panels.len(), 2);
-    assert_eq!(selected.len(), 2);
-    assert_eq!(views.active().selected_panel_id, selected.last().cloned());
+    assert_eq!(views.active().selected_panel_id, Some(loss));
     assert_eq!(views.active().panels[0].metric_key.as_str(), "loss");
     assert_eq!(views.active().panels[1].metric_key.as_str(), "accuracy");
 }
@@ -108,7 +103,7 @@ fn run_limit_allows_removal_and_is_independent_per_view() {
         assert!(
             views
                 .toggle_active_run(run(index), true)
-                .expect("the first 20 Runs should be selectable")
+                .expect("selecting up to the visible Run limit should succeed")
         );
     }
     assert_eq!(
@@ -515,22 +510,87 @@ fn unimported_projects_clear_every_view_without_touching_other_projects() {
 }
 
 #[test]
-fn timeline_home_follows_the_latest_selected_metric_extent() {
+fn timeline_follows_the_selected_overview_and_clears_after_removing_the_last_panel() {
     let mut views = AnalysisViews::default();
-    views.record_active_metric_extent(
-        MetricKey::from_string("loss"),
-        Some(AlignmentViewport::new(10, 20).expect("test extent should be valid")),
-    );
-
-    let home = views
-        .record_active_metric_extent(
-            MetricKey::from_string("accuracy"),
-            Some(AlignmentViewport::new(5, 15).expect("test extent should be valid")),
+    let mut select = |name, generation, start, end| {
+        let id = views.select_active_metric(MetricKey::from_string(name));
+        let viewport = AlignmentViewport::new(start, end).unwrap();
+        views.begin_active_panel_read(&id, ReadKind::Overview, generation);
+        assert!(views.complete_active_panel_read(
+            ReadKind::Overview,
+            panel_completion(
+                &id,
+                generation,
+                Vec::new(),
+                Some(CurveSnapshot {
+                    viewport,
+                    real_range: Some(viewport),
+                    series: Vec::new(),
+                }),
+                Vec::new()
+            )
+        ));
+        let home = views.active().navigation.brush().unwrap().home();
+        assert_eq!((home.start(), home.end()), (start as f64, end as f64));
+        id
+    };
+    let first = select("loss", Generation(1), 10, 20);
+    let second = select("accuracy", Generation(2), 5, 15);
+    let empty = views.select_active_metric(MetricKey::from_string("missing"));
+    views.begin_active_panel_read(&empty, ReadKind::Overview, Generation(3));
+    assert!(views.complete_active_panel_read(
+        ReadKind::Overview,
+        panel_completion(
+            &empty,
+            Generation(3),
+            Vec::new(),
+            Some(CurveSnapshot {
+                viewport: AlignmentViewport::new(0, i64::MAX).unwrap(),
+                real_range: None,
+                series: Vec::new(),
+            }),
+            Vec::new(),
         )
-        .expect("metric extents should produce a timeline home");
+    ));
+    // Empty panels must not remove the shared axis from the other curves.
+    assert_eq!(views.active().navigation.brush().unwrap().home().end(), 15.);
+    assert!(views.remove_active_panel(&empty));
+    assert!(views.remove_active_panel(&second));
+    assert_eq!(views.active().navigation.brush().unwrap().home().end(), 20.);
+    assert!(views.remove_active_panel(&first));
+    assert!(views.active().navigation.brush().is_none());
+}
 
-    assert_eq!((home.start(), home.end()), (5, 15));
-    assert_eq!(views.active().timeline_extents.len(), 1);
+#[test]
+fn an_empty_selected_metric_keeps_other_tracks_navigable_on_open() {
+    for empty_first in [false, true] {
+        let mut views = AnalysisViews::default();
+        let loss = views.select_active_metric(MetricKey::from_string("loss"));
+        let empty = views.select_active_metric(MetricKey::from_string("missing"));
+        let extent = AlignmentViewport::new(10, 20).unwrap();
+        for id in if empty_first {
+            [&empty, &loss]
+        } else {
+            [&loss, &empty]
+        } {
+            let generation = if id == &loss {
+                Generation(1)
+            } else {
+                Generation(2)
+            };
+            views.begin_active_panel_read(id, ReadKind::Overview, generation);
+            let snapshot = CurveSnapshot {
+                viewport: AlignmentViewport::new(0, i64::MAX).unwrap(),
+                real_range: (id == &loss).then_some(extent),
+                series: Vec::new(),
+            };
+            assert!(views.complete_active_panel_read(
+                ReadKind::Overview,
+                panel_completion(id, generation, vec![], Some(snapshot), vec![])
+            ));
+        }
+        assert_eq!(views.active().navigation.selected_viewport(), Some(extent));
+    }
 }
 
 #[test]
@@ -538,7 +598,7 @@ fn selecting_a_cached_metric_reuses_its_overview_and_extent() {
     let mut views = AnalysisViews::default();
     let loss = views.select_active_metric(MetricKey::from_string("loss"));
     let extent = AlignmentViewport::new(10, 20).expect("test extent should be valid");
-    views.begin_active_panel_overview(&loss, Generation(1), 800);
+    views.begin_active_panel_read(&loss, ReadKind::Overview, Generation(1));
 
     let accuracy = views.select_active_metric(MetricKey::from_string("accuracy"));
 
@@ -547,11 +607,9 @@ fn selecting_a_cached_metric_reuses_its_overview_and_extent() {
         panel_completion(
             &loss,
             Generation(1),
-            PanelReadMode::Replace,
             Vec::new(),
             Some(CurveSnapshot {
                 viewport: AlignmentViewport::new(0, i64::MAX).expect("overview viewport"),
-                point_budget: crate::data::query::overview_budget(800),
                 real_range: Some(extent),
                 series: Vec::new(),
             }),
@@ -577,7 +635,7 @@ fn selecting_a_cached_metric_reuses_its_overview_and_extent() {
 }
 
 #[test]
-fn progressive_overview_merge_unions_ranges_and_tracks_run_budgets() {
+fn adding_runs_merges_overview_ranges_and_remembers_completed_reads() {
     let mut views = AnalysisViews::default();
     let run = |id| {
         RunRef::new(
@@ -590,22 +648,19 @@ fn progressive_overview_merge_unions_ranges_and_tracks_run_budgets() {
     let second = run("second");
     views.active_mut().runs = vec![first.clone(), second.clone()];
     let panel_id = views.select_active_metric(MetricKey::from_string("loss"));
-    let snapshot = |start, end, point_budget| CurveSnapshot {
-        viewport: AlignmentViewport::new(start, end).expect("test viewport should be valid"),
-        point_budget,
-        real_range: None,
-        series: Vec::new(),
+    let snapshot = |run: &RunRef, start, end| {
+        let viewport = AlignmentViewport::new(start, end).expect("valid test viewport");
+        populated_curve_snapshot(run.clone(), viewport)
     };
 
-    views.begin_active_panel_overview(&panel_id, Generation(1), 800);
+    views.begin_active_panel_read(&panel_id, ReadKind::Overview, Generation(1));
     assert!(views.complete_active_panel_read(
         ReadKind::Overview,
         panel_completion(
             &panel_id,
             Generation(1),
-            PanelReadMode::Replace,
             vec![first.clone()],
-            Some(snapshot(0, 10, 400)),
+            Some(snapshot(&first, 0, 10)),
             Vec::new(),
         ),
     ));
@@ -616,28 +671,50 @@ fn progressive_overview_merge_unions_ranges_and_tracks_run_budgets() {
             .overview_revision,
         1,
     );
-    views.begin_active_panel_overview(&panel_id, Generation(2), 1_200);
+    let detail = snapshot(&first, 1, 2);
+    views.begin_active_panel_detail(
+        &panel_id,
+        Generation(2),
+        detail.viewport,
+        vec![first.clone()],
+    );
+    assert!(views.complete_active_panel_read(
+        ReadKind::Detail,
+        panel_completion(
+            &panel_id,
+            Generation(2),
+            vec![first.clone()],
+            Some(detail),
+            Vec::new()
+        ),
+    ));
+    views.begin_active_panel_read(&panel_id, ReadKind::Overview, Generation(3));
     assert!(views.complete_active_panel_read(
         ReadKind::Overview,
         panel_completion(
             &panel_id,
-            Generation(2),
-            PanelReadMode::Merge,
+            Generation(3),
             vec![second.clone()],
-            Some(snapshot(20, 30, 600)),
+            Some(snapshot(&second, 20, 30)),
             Vec::new(),
         ),
     ));
 
     let panel = views.active_panel(&panel_id).expect("panel should remain");
-    assert_eq!(panel.overview_revision, 2);
+    assert_eq!(panel.overview_revision, 3);
+    assert!(panel.detail.is_none());
+    assert!(panel.detail_request.is_none());
     let overview = panel.overview.as_ref().expect("overview should merge");
     assert_eq!(
         (overview.viewport.start(), overview.viewport.end()),
         (0, 30)
     );
-    assert!(panel.overview_run_resolved(&first, 400));
-    assert!(panel.overview_run_resolved(&second, 600));
+    assert_eq!(overview.real_range, Some(overview.viewport));
+    assert_eq!(overview.series.len(), 2);
+    assert_eq!(overview.series[0].run_ref, first);
+    assert_eq!(overview.series[1].run_ref, second);
+    assert!(panel.overview_coverage.contains(&first));
+    assert!(panel.overview_coverage.contains(&second));
 }
 
 #[test]
@@ -650,21 +727,13 @@ fn metric_panels_keep_independent_generations_and_source_errors() {
 
     assert!(!views.complete_active_panel_read(
         ReadKind::Detail,
-        panel_completion(
-            &first,
-            Generation(2),
-            PanelReadMode::Replace,
-            Vec::new(),
-            None,
-            Vec::new(),
-        ),
+        panel_completion(&first, Generation(2), Vec::new(), None, Vec::new(),),
     ));
     assert!(views.complete_active_panel_read(
         ReadKind::Detail,
         panel_completion(
             &second,
             Generation(2),
-            PanelReadMode::Replace,
             Vec::new(),
             None,
             vec![SourceReadFailure {
@@ -700,12 +769,11 @@ fn deactivating_a_view_cancels_every_panel_generation() {
     let viewport = AlignmentViewport::new(10, 20).expect("viewport should be valid");
     let snapshot = CurveSnapshot {
         viewport,
-        point_budget: 500,
         real_range: Some(viewport),
         series: Vec::new(),
     };
     views.begin_active_panel_read(&panel, ReadKind::Overview, Generation(1));
-    views.begin_active_panel_detail(&panel, Generation(2), viewport, 800);
+    views.begin_active_panel_detail(&panel, Generation(2), viewport, vec![]);
     views.begin_active_panel_read(&panel, ReadKind::Inspector, Generation(3));
     {
         let panel = views.active_panel_mut(&panel).expect("panel should exist");
@@ -721,7 +789,6 @@ fn deactivating_a_view_cancels_every_panel_generation() {
             message: "inspector failed".to_owned(),
         });
     }
-    views.record_active_metric_extent(MetricKey::from_string("loss"), Some(viewport));
 
     views.release_active_query_state();
 
@@ -732,10 +799,10 @@ fn deactivating_a_view_cancels_every_panel_generation() {
     assert!(!panel.is_pending(ReadKind::Overview));
     assert!(!panel.is_pending(ReadKind::Detail));
     assert!(!panel.is_pending(ReadKind::Inspector));
-    assert!(panel.requested_detail_viewport.is_none());
+    assert!(panel.detail_request.is_none());
     assert!(panel.source_errors.is_empty());
     assert!(panel.inspector_errors.is_empty());
-    assert!(views.active().timeline_extents.is_empty());
+    assert!(panel.overview_coverage.is_empty());
 }
 
 #[test]
@@ -750,13 +817,12 @@ fn nonempty_detail_payloads_are_evicted_and_stale_results_do_not_repopulate() {
     );
     let viewport = AlignmentViewport::new(0, 10).expect("viewport should be valid");
     for (panel, generation) in [(&first, 1), (&second, 2)] {
-        views.begin_active_panel_detail(panel, Generation(generation), viewport, 800);
+        views.begin_active_panel_detail(panel, Generation(generation), viewport, vec![run.clone()]);
         assert!(views.complete_active_panel_read(
             ReadKind::Detail,
             panel_completion(
                 panel,
                 Generation(generation),
-                PanelReadMode::Replace,
                 vec![run.clone()],
                 Some(populated_curve_snapshot(run.clone(), viewport)),
                 Vec::new(),
@@ -787,7 +853,6 @@ fn nonempty_detail_payloads_are_evicted_and_stale_results_do_not_repopulate() {
         panel_completion(
             &first,
             Generation(1),
-            PanelReadMode::Replace,
             vec![run.clone()],
             Some(populated_curve_snapshot(run, viewport)),
             Vec::new(),
@@ -797,50 +862,44 @@ fn nonempty_detail_payloads_are_evicted_and_stale_results_do_not_repopulate() {
 }
 
 #[test]
-fn ten_thousand_panel_identity_scroll_keeps_payloads_to_retained_window() {
+fn scrolling_keeps_payloads_only_in_the_retained_window() {
     let mut views = AnalysisViews::default();
-    let started = Instant::now();
-    let panel_ids = views.select_active_metrics(
-        (0..10_000).map(|index| MetricKey::from_string(format!("metric-{index}"))),
-    );
-    let identity_elapsed = started.elapsed();
-    let started = Instant::now();
-    let cloned_panels = views.active().panels.to_vec();
-    let clone_elapsed = started.elapsed();
-    std::hint::black_box(&cloned_panels);
-    eprintln!(
-        "panel boundary: identities={} identity_ms={:.3} full_clone_ms={:.3}",
-        panel_ids.len(),
-        identity_elapsed.as_secs_f64() * 1_000.,
-        clone_elapsed.as_secs_f64() * 1_000.,
-    );
+    let panel_ids = (0..12)
+        .map(|index| views.select_active_metric(MetricKey::from_string(format!("metric-{index}"))))
+        .collect::<Vec<_>>();
     let viewport = AlignmentViewport::new(0, 100).expect("viewport should be valid");
     let snapshot = || CurveSnapshot {
         viewport,
-        point_budget: 2,
         real_range: Some(viewport),
         series: Vec::new(),
     };
     for (generation, panel_id) in panel_ids.iter().take(8).enumerate() {
-        views.begin_active_panel_detail(panel_id, Generation(generation as u64 + 1), viewport, 800);
+        views.begin_active_panel_detail(
+            panel_id,
+            Generation(generation as u64 + 1),
+            viewport,
+            vec![],
+        );
         assert!(views.complete_active_panel_read(
             ReadKind::Detail,
             panel_completion(
                 panel_id,
                 Generation(generation as u64 + 1),
-                PanelReadMode::Replace,
                 Vec::new(),
                 Some(snapshot()),
                 Vec::new(),
             ),
         ));
-        views.begin_active_panel_overview(panel_id, Generation(generation as u64 + 10_001), 800);
+        views.begin_active_panel_read(
+            panel_id,
+            ReadKind::Overview,
+            Generation(generation as u64 + 11),
+        );
         assert!(views.complete_active_panel_read(
             ReadKind::Overview,
             panel_completion(
                 panel_id,
-                Generation(generation as u64 + 10_001),
-                PanelReadMode::Replace,
+                Generation(generation as u64 + 11),
                 Vec::new(),
                 Some(snapshot()),
                 Vec::new(),
@@ -868,14 +927,13 @@ fn ten_thousand_panel_identity_scroll_keeps_payloads_to_retained_window() {
             .count(),
         6
     );
-    let evicted = &panel_ids[9_999];
-    views.begin_active_panel_detail(evicted, Generation(20_000), viewport, 800);
+    let evicted = &panel_ids[7];
+    views.begin_active_panel_detail(evicted, Generation(20), viewport, vec![]);
     assert!(!views.complete_active_panel_read(
         ReadKind::Detail,
         panel_completion(
             evicted,
-            Generation(19_999),
-            PanelReadMode::Replace,
+            Generation(8),
             Vec::new(),
             Some(snapshot()),
             Vec::new(),
@@ -898,30 +956,27 @@ fn hidden_panel_details_are_evicted() {
     let viewport = AlignmentViewport::new(0, 100).expect("viewport should be valid");
     let snapshot = |viewport| CurveSnapshot {
         viewport,
-        point_budget: 500,
         real_range: Some(viewport),
         series: Vec::new(),
     };
 
-    views.begin_active_panel_detail(&first_panel, Generation(1), viewport, 800);
+    views.begin_active_panel_detail(&first_panel, Generation(1), viewport, vec![]);
     assert!(views.complete_active_panel_read(
         ReadKind::Detail,
         panel_completion(
             &first_panel,
             Generation(1),
-            PanelReadMode::Replace,
             Vec::new(),
             Some(snapshot(viewport)),
             Vec::new(),
         ),
     ));
-    views.begin_active_panel_detail(&second_panel, Generation(2), viewport, 800);
+    views.begin_active_panel_detail(&second_panel, Generation(2), viewport, vec![]);
     assert!(views.complete_active_panel_read(
         ReadKind::Detail,
         panel_completion(
             &second_panel,
             Generation(2),
-            PanelReadMode::Replace,
             Vec::new(),
             Some(snapshot(viewport)),
             Vec::new(),

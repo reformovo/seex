@@ -1,8 +1,8 @@
 # Static Web Viewer and Direct DuckLake Sources
 
-> Status: Draft. This note is exploratory and does not change the accepted
-> desktop-first decision, native storage boundary, Roadmap order, or product
-> compatibility contracts.
+> Historical exploration, not a delivery plan. The native Viewer remains
+> [desktop-first](../adr/0011-desktop-first-curve-viewer.md). Current stores
+> use [local SQLite and DuckLake](../native-storage-boundary.md).
 
 ## Summary
 
@@ -16,23 +16,10 @@ run in a Web Worker, load a matching DuckLake WebAssembly extension, attach a
 local or remote catalog read-only, and expose `dl.metric_points` together with
 the Seex-owned catalog application tables.
 
-## Roadmap Position
-
-The fixed U4 through U7 order remains. The Roadmap places data export and Web
-UI in independent phases after beta qualification. Unless a new ADR supersedes
-desktop-first, this work starts after U7 with a bounded compatibility spike.
-
-- Reader owns axes, half-open ranges, strict point bounds, real samples,
-  completeness, and evidence.
-- Native and Web query implementations must agree on last-write-wins,
-  neighbors, diagnostics, and stale cancellation.
-- U5 keeps `seex-plot` free of SDK, storage, PyO3, GPUI, and browser dependencies.
-- U6 workbench references use Source aliases rather than paths.
-
 ## Working Terminology
 
 The canonical **Data source** is currently local-native. This draft proposes a
-broader term but does not update `CONTEXT.md` before an ADR is accepted.
+broader term than the current [glossary](../glossary.md).
 
 - **Web Source**: one read-only Seex DuckLake made available to the Web Viewer.
 - **Source transport**: how a browser reaches a Web Source, either through a
@@ -104,7 +91,7 @@ registers its catalog and data under stable virtual paths, preserving layout:
 
 ```text
 <root>/.seex/config.toml
-<root>/.seex/catalog.ducklake
+<root>/.seex/catalog.sqlite
 <root>/.seex/data/**
 ```
 
@@ -127,11 +114,12 @@ queried. This requires neither catalog server nor Seex service.
 Remote servers must support browser CORS and byte-range reads. Credentials are
 provided by the user, remain browser-local, and are never sent to Seex.
 
-## Catalog Backends
+## Catalog compatibility
 
-The first target is DuckDB catalog: `catalog.ducklake` contains DuckLake
-metadata and all Seex-owned catalog application tables. SQLite is separate
-acceptance because its complete browser path still needs validation.
+The earlier proposal assumed a DuckDB catalog. It would now have to show
+that DuckDB-Wasm can read an existing v5 SQLite catalog, including DuckLake
+inline rows, and reproduce [Step and sampling semantics](../comparison-semantics.md)
+without modifying the store. A Parquet glob is not equivalent.
 
 ## Compatibility and Safety
 
@@ -144,42 +132,11 @@ acceptance because its complete browser path still needs validation.
 - Serve COOP/COEP headers required by GPUI/DuckDB workers and SharedArrayBuffer.
 - Load executable WASM only from pinned origins and verify no-upload behavior.
 
-## Compatibility Spike
-
-The first Web candidate must:
-
-1. load a pinned, signed DuckLake extension in DuckDB-Wasm;
-2. attach a real Seex DuckDB catalog read-only without migration;
-3. discover Projects, Runs, and metric aggregates through Seex-owned tables;
-4. query `dl.metric_points`, including persisted inline data;
-5. query a terminal Run's partitioned local Parquet data;
-6. attach an immutable remote catalog and read HTTP/S3 Parquet with CORS;
-7. match native Reader results for last-write-wins, axes, ranges, neighbors,
-   strict bounds, completeness, and diagnostics;
-8. cancel stale work without publishing a stale workbench snapshot; and
-9. retain no user data or credentials in Seex infrastructure.
-
-Portable export is justified only if direct access fails a required boundary.
-
-## Proposed Post-Beta Phases
-
-- **W0 — DuckLake-Wasm compatibility:** execute the spike above with fixed
-  local and Frozen Source fixtures.
-- **W1 — Browser Reader:** implement the read-only Source adapter, parity tests,
-  worker cancellation, and bounded query path.
-- **W2 — GPUI Web Viewer:** add a private Web composition root, browser Source
-  registry, workbench persistence, and shared renderer integration.
-- **W3 — seex.dev qualification:** verify browsers, permissions, CORS/S3,
-  no-upload behavior, performance, accessibility, and static release artifacts.
-
-Portable export remains optional for interchange or backend-neutral archival.
-
 ## Open Questions
 
 - Must Web v1 read a Source while a native writer is active?
 - Which browsers, directory fallbacks, and cloud authentication modes are supported?
 - May the browser cache catalogs or Parquet in OPFS, and under what control?
-- Must SQLite catalog parity block the first Web release?
 - How are native DuckDB/DuckLake versions mapped to Web reader bundles?
 - Should Frozen Source become canonical terminology if this design is accepted?
 
@@ -189,7 +146,7 @@ Portable export remains optional for interchange or backend-neutral archival.
 - [Desktop-first Viewer ADR](../adr/0011-desktop-first-curve-viewer.md)
 - [Native storage boundary](../native-storage-boundary.md)
 - [Crate boundaries](../crate-boundaries.md)
-- [Viewer configuration and workbench state](viewer-configuration-and-workbench-state.md)
+- [Viewer configuration and workbench state](../viewer-workbench.md)
 - [DuckDB-Wasm extensions](https://duckdb.org/docs/stable/clients/wasm/extensions)
 - [Extensions for DuckDB-Wasm](https://duckdb.org/2023/12/18/duckdb-extensions-in-wasm.html)
 - [DuckLake connection parameters](https://ducklake.select/docs/stable/duckdb/usage/connecting)

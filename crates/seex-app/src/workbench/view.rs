@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::data::query::{CurveSnapshot, InspectorSnapshot};
 use crate::data::worker::{Generation, ReadKind};
 use crate::domain::{DataSourceId, MAX_SELECTED_RUNS, RunRef, SelectionError, ViewNavigation};
 use crate::workbench::panel_reads::{
-    AnalysisViewId, MetricPanelId, PanelReadMode, PanelReadSnapshot, SourceReadFailure,
+    AnalysisViewId, MetricPanelId, PanelReadSnapshot, SourceReadFailure, union_range,
 };
 use crate::workbench::toml_document::{SavedRunRef, TomlWorkbenchDocument};
 
@@ -48,22 +48,16 @@ pub struct MetricPanel {
     pub detail: Option<Arc<CurveSnapshot>>,
     pub source_errors: Vec<SourceReadFailure>,
     pub overview_generation: Option<Generation>,
-    pub requested_overview_budget: Option<u32>,
-    pub overview_coverage: HashMap<RunRef, OverviewRunCoverage>,
+    /// Includes failed reads so a broken source does not trigger a retry loop.
+    pub overview_coverage: HashSet<RunRef>,
     pub detail_generation: Option<Generation>,
     pub overview_revision: u64,
     pub detail_revision: u64,
-    pub logical_width: u32,
-    pub requested_detail_viewport: Option<AlignmentViewport>,
+    /// Includes failed requests, so unchanged selections wait for an explicit refresh.
+    pub detail_request: Option<(AlignmentViewport, Vec<RunRef>)>,
     pub inspector: Option<Arc<InspectorSnapshot>>,
     pub inspector_generation: Option<Generation>,
     pub inspector_errors: Vec<SourceReadFailure>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OverviewRunCoverage {
-    pub budget: u32,
-    pub failed: bool,
 }
 
 impl MetricPanel {
@@ -76,13 +70,11 @@ impl MetricPanel {
             detail: None,
             source_errors: Vec::new(),
             overview_generation: None,
-            requested_overview_budget: None,
-            overview_coverage: HashMap::new(),
+            overview_coverage: HashSet::new(),
             detail_generation: None,
             overview_revision: 0,
             detail_revision: 0,
-            logical_width: 1_000,
-            requested_detail_viewport: None,
+            detail_request: None,
             inspector: None,
             inspector_generation: None,
             inspector_errors: Vec::new(),
@@ -98,43 +90,10 @@ impl MetricPanel {
         }
     }
 
-    pub fn needs_detail(&self, viewport: AlignmentViewport, logical_width: u32) -> bool {
-        if self.is_pending(ReadKind::Detail) {
-            return false;
-        }
-        self.detail.as_ref().map_or_else(
-            || {
-                self.requested_detail_viewport != Some(viewport)
-                    || self.logical_width != logical_width
-            },
-            |snapshot| {
-                !contains_viewport(snapshot.viewport, viewport)
-                    || snapshot.point_budget < crate::data::query::detail_budget(logical_width)
-            },
-        )
-    }
-
     pub fn detail_covers(&self, viewport: AlignmentViewport) -> bool {
         self.detail
             .as_ref()
             .is_some_and(|snapshot| contains_viewport(snapshot.viewport, viewport))
-    }
-
-    pub fn needs_overview(&self, logical_width: u32) -> bool {
-        if self.is_pending(ReadKind::Overview) {
-            return false;
-        }
-        let budget = crate::data::query::overview_budget(logical_width);
-        self.overview.as_ref().map_or_else(
-            || self.requested_overview_budget != Some(budget),
-            |snapshot| snapshot.point_budget < budget,
-        )
-    }
-
-    pub fn overview_run_resolved(&self, run: &RunRef, budget: u32) -> bool {
-        self.overview_coverage
-            .get(run)
-            .is_some_and(|coverage| coverage.budget >= budget)
     }
 }
 
@@ -148,7 +107,6 @@ pub struct AnalysisView {
     pub panels: Vec<MetricPanel>,
     pub selected_panel_id: Option<MetricPanelId>,
     pub navigation: ViewNavigation,
-    pub timeline_extents: HashMap<MetricKey, AlignmentViewport>,
 }
 
 #[derive(Clone)]
@@ -193,7 +151,6 @@ impl Default for AnalysisViews {
             panels: Vec::new(),
             selected_panel_id: None,
             navigation: ViewNavigation::default(),
-            timeline_extents: HashMap::new(),
         };
         Self {
             active_view_id: view.view_id.clone(),
@@ -295,7 +252,6 @@ impl AnalysisViews {
                 panels,
                 selected_panel_id,
                 navigation,
-                timeline_extents: HashMap::new(),
             });
         }
         if views.is_empty() {
@@ -419,7 +375,6 @@ impl AnalysisViews {
             panels: Vec::new(),
             selected_panel_id: None,
             navigation: ViewNavigation::default(),
-            timeline_extents: HashMap::new(),
         });
         self.active_view_id = view_id.clone();
         view_id
@@ -437,7 +392,6 @@ impl AnalysisViews {
             panels: active.panels,
             selected_panel_id: active.selected_panel_id,
             navigation: active.navigation,
-            timeline_extents: active.timeline_extents,
         });
         self.active_view_id = view_id.clone();
         view_id
@@ -609,43 +563,18 @@ impl AnalysisViews {
     }
 
     pub fn select_active_metric(&mut self, metric_key: MetricKey) -> MetricPanelId {
-        self.select_active_metrics([metric_key])
-            .into_iter()
-            .next()
-            .expect("single metric selection must produce one panel")
-    }
-
-    pub(crate) fn select_active_metrics(
-        &mut self,
-        metric_keys: impl IntoIterator<Item = MetricKey>,
-    ) -> Vec<MetricPanelId> {
-        let mut existing = self
-            .active()
-            .panels
-            .iter()
-            .map(|panel| (panel.metric_key.clone(), panel.panel_id.clone()))
-            .collect::<HashMap<_, _>>();
-        let mut selected = Vec::new();
-        let mut seen = HashSet::new();
-        for metric_key in metric_keys {
-            if !seen.insert(metric_key.clone()) {
-                continue;
-            }
-            let panel_id = if let Some(panel_id) = existing.get(&metric_key) {
-                panel_id.clone()
-            } else {
-                let panel = MetricPanel::new(metric_key.clone());
-                let panel_id = panel.panel_id.clone();
-                self.active_mut().panels.push(panel);
-                existing.insert(metric_key, panel_id.clone());
-                panel_id
-            };
-            selected.push(panel_id);
-        }
-        if let Some(panel_id) = selected.last() {
-            select_panel(self.active_mut(), panel_id);
-        }
-        selected
+        let view = self.active_mut();
+        let panel_id = if let Some(panel) = view.panels.iter().find(|p| p.metric_key == metric_key)
+        {
+            panel.panel_id.clone()
+        } else {
+            let panel = MetricPanel::new(metric_key);
+            let id = panel.panel_id.clone();
+            view.panels.push(panel);
+            id
+        };
+        select_panel(view, &panel_id);
+        panel_id
     }
 
     pub fn remove_active_panel(&mut self, panel_id: &MetricPanelId) -> bool {
@@ -657,8 +586,7 @@ impl AnalysisViews {
         else {
             return false;
         };
-        let removed = view.panels.remove(index);
-        view.timeline_extents.remove(&removed.metric_key);
+        view.panels.remove(index);
         if view.selected_panel_id.as_ref() == Some(panel_id) {
             view.selected_panel_id = view
                 .panels
@@ -699,16 +627,6 @@ impl AnalysisViews {
         true
     }
 
-    pub fn cancel_active_panel_reads(&mut self) {
-        for panel in &mut self.active_mut().panels {
-            panel.overview_generation = None;
-            panel.requested_overview_budget = None;
-            panel.detail_generation = None;
-            panel.inspector_generation = None;
-            panel.requested_detail_viewport = None;
-        }
-    }
-
     pub fn release_active_query_state(&mut self) {
         invalidate_view_panels(self.active_mut());
     }
@@ -730,25 +648,12 @@ impl AnalysisViews {
         }
     }
 
-    pub fn begin_active_panel_overview(
-        &mut self,
-        panel_id: &MetricPanelId,
-        generation: Generation,
-        logical_width: u32,
-    ) {
-        let Some(panel) = self.active_panel_mut(panel_id) else {
-            return;
-        };
-        panel.overview_generation = Some(generation);
-        panel.requested_overview_budget = Some(crate::data::query::overview_budget(logical_width));
-    }
-
     pub fn begin_active_panel_detail(
         &mut self,
         panel_id: &MetricPanelId,
         generation: Generation,
         viewport: AlignmentViewport,
-        logical_width: u32,
+        runs: Vec<RunRef>,
     ) {
         let Some(panel) = self.active_panel_mut(panel_id) else {
             return;
@@ -757,15 +662,14 @@ impl AnalysisViews {
             panel.detail = None;
         }
         panel.detail_generation = Some(generation);
-        panel.requested_detail_viewport = Some(viewport);
-        panel.logical_width = logical_width;
+        panel.detail_request = Some((viewport, runs));
     }
 
     pub fn retain_active_detail_coverage(&mut self, viewport: AlignmentViewport) -> bool {
         let mut changed = false;
         for panel in &mut self.active_mut().panels {
             let had_generation = panel.detail_generation.take().is_some();
-            let had_request = panel.requested_detail_viewport.take().is_some();
+            let had_request = panel.detail_request.take().is_some();
             let dropped_detail = if panel.detail_covers(viewport) {
                 false
             } else {
@@ -785,8 +689,8 @@ impl AnalysisViews {
             }
             let had_detail = panel.detail.take().is_some();
             let had_generation = panel.detail_generation.take().is_some();
-            let had_viewport = panel.requested_detail_viewport.take().is_some();
-            changed |= had_detail || had_generation || had_viewport;
+            let had_request = panel.detail_request.take().is_some();
+            changed |= had_detail || had_generation || had_request;
             if selected.as_ref() != Some(&panel.panel_id) {
                 panel.source_errors.clear();
             }
@@ -804,8 +708,7 @@ impl AnalysisViews {
             let had_coverage = !panel.overview_coverage.is_empty();
             panel.overview_coverage.clear();
             let had_generation = panel.overview_generation.take().is_some();
-            let had_budget = panel.requested_overview_budget.take().is_some();
-            changed |= had_overview || had_coverage || had_generation || had_budget;
+            changed |= had_overview || had_coverage || had_generation;
         }
         changed
     }
@@ -824,9 +727,12 @@ impl AnalysisViews {
         } = completed;
         let panel_id = &tag.panel_id;
         let generation = tag.generation;
-        let mode = tag.mode;
-        let run_order = self.active().runs.clone();
-        let Some(panel) = self.active_panel_mut(panel_id) else {
+        let view = self.active_mut();
+        let Some(panel) = view
+            .panels
+            .iter_mut()
+            .find(|panel| &panel.panel_id == panel_id)
+        else {
             return false;
         };
         let expected = match kind {
@@ -839,59 +745,39 @@ impl AnalysisViews {
             return false;
         }
         *expected = None;
-        if mode == PanelReadMode::Merge {
-            for failure in &source_errors {
-                if !panel.source_errors.contains(failure) {
-                    panel.source_errors.push(failure.clone());
+        if kind == ReadKind::Overview {
+            if panel.overview_coverage.is_empty() {
+                panel.source_errors.clear();
+            }
+            for failure in source_errors {
+                if !panel.source_errors.contains(&failure) {
+                    panel.source_errors.push(failure);
                 }
+            }
+            // A zoomed frame for the previous selection would hide the new Runs.
+            if requested_runs
+                .iter()
+                .any(|run| !panel.overview_coverage.contains(run))
+            {
+                panel.detail = None;
+                panel.detail_generation = None;
+                panel.detail_request = None;
+            }
+            panel.overview_coverage.extend(requested_runs);
+            if let Some(snapshot) = snapshot {
+                merge_overview_snapshot(&mut panel.overview, snapshot, &view.runs);
+                panel.overview_revision = generation.0;
+            }
+            if view.selected_panel_id.as_ref() == Some(panel_id)
+                || view.navigation.brush().is_none()
+            {
+                reset_selected_extent(view);
             }
         } else {
-            panel.source_errors = source_errors.clone();
-            if kind == ReadKind::Overview {
-                panel.overview_coverage.clear();
-            }
-        }
-        if kind == ReadKind::Overview {
-            let budget = panel.requested_overview_budget.unwrap_or(0);
-            for run in requested_runs {
-                let failed = source_errors
-                    .iter()
-                    .any(|failure| failure.source_id == run.source_id);
-                panel
-                    .overview_coverage
-                    .insert(run, OverviewRunCoverage { budget, failed });
-            }
-        }
-        if let Some(snapshot) = snapshot {
-            match kind {
-                ReadKind::Overview => {
-                    if mode == PanelReadMode::Merge {
-                        merge_overview_snapshot(&mut panel.overview, snapshot, &run_order);
-                    } else {
-                        panel.overview = Some(Arc::new(snapshot));
-                    }
-                    panel.overview_revision = generation.0;
-                    if let Some(overview) = panel.overview.as_mut()
-                        && let Some(minimum_budget) = overview
-                            .series
-                            .iter()
-                            .filter_map(|curve| panel.overview_coverage.get(&curve.run_ref))
-                            .map(|coverage| coverage.budget)
-                            .min()
-                    {
-                        Arc::make_mut(overview).point_budget = minimum_budget;
-                    }
-                }
-                ReadKind::Detail => {
-                    if mode == PanelReadMode::Merge {
-                        merge_curve_snapshot(&mut panel.detail, snapshot, &run_order);
-                    } else {
-                        panel.detail = Some(Arc::new(snapshot));
-                    }
-                    panel.detail_revision = generation.0;
-                }
-                ReadKind::Inspector => {}
-                ReadKind::Catalog => {}
+            panel.source_errors = source_errors;
+            if let Some(snapshot) = snapshot {
+                panel.detail = Some(Arc::new(snapshot));
+                panel.detail_revision = generation.0;
             }
         }
         true
@@ -918,24 +804,6 @@ impl AnalysisViews {
         true
     }
 
-    pub fn record_active_metric_extent(
-        &mut self,
-        metric_key: MetricKey,
-        extent: Option<AlignmentViewport>,
-    ) -> Option<AlignmentViewport> {
-        self.active_mut().timeline_extents.clear();
-        if let Some(extent) = extent {
-            self.active_mut()
-                .timeline_extents
-                .insert(metric_key, extent);
-        }
-        extent
-    }
-
-    pub fn clear_active_timeline_extents(&mut self) {
-        self.invalidate_active_panels();
-    }
-
     pub fn remove_source(&mut self, source_id: &DataSourceId) {
         for view in &mut self.views {
             let previous = view.runs.len();
@@ -953,20 +821,7 @@ impl AnalysisViews {
                 || view.pinned_runs.len() != previous_pinned
                 || removed_baseline
             {
-                view.timeline_extents.clear();
-                for panel in &mut view.panels {
-                    panel.overview = None;
-                    panel.detail = None;
-                    panel.source_errors.clear();
-                    panel.overview_generation = None;
-                    panel.requested_overview_budget = None;
-                    panel.overview_coverage.clear();
-                    panel.detail_generation = None;
-                    panel.requested_detail_viewport = None;
-                    panel.inspector = None;
-                    panel.inspector_generation = None;
-                    panel.inspector_errors.clear();
-                }
+                invalidate_view_panels(view);
             }
         }
         self.pinned_projects
@@ -978,68 +833,11 @@ impl AnalysisViews {
         self.archived_runs.retain(|run| &run.source_id != source_id);
     }
 
-    fn invalidate_active_panels(&mut self) {
-        let view = self.active_mut();
-        view.timeline_extents.clear();
-        for panel in &mut view.panels {
-            panel.overview = None;
-            panel.detail = None;
-            panel.source_errors.clear();
-            panel.overview_generation = None;
-            panel.requested_overview_budget = None;
-            panel.overview_coverage.clear();
-            panel.detail_generation = None;
-            panel.requested_detail_viewport = None;
-            panel.inspector = None;
-            panel.inspector_generation = None;
-            panel.inspector_errors.clear();
-        }
-    }
-
     fn next_view_id(&mut self) -> AnalysisViewId {
         let view_id = AnalysisViewId::from_string(format!("view-{}", self.next_id));
         self.next_id = self.next_id.saturating_add(1);
         view_id
     }
-}
-
-fn merge_curve_snapshot(
-    current: &mut Option<Arc<CurveSnapshot>>,
-    incoming: CurveSnapshot,
-    run_order: &[RunRef],
-) {
-    let Some(current_snapshot) = current.as_mut() else {
-        *current = Some(Arc::new(incoming));
-        return;
-    };
-    if current_snapshot.viewport != incoming.viewport
-        || current_snapshot.point_budget != incoming.point_budget
-    {
-        *current = Some(Arc::new(incoming));
-        return;
-    }
-    let snapshot = Arc::make_mut(current_snapshot);
-    for curve in incoming.series {
-        snapshot
-            .series
-            .retain(|existing| existing.run_ref != curve.run_ref);
-        snapshot.series.push(curve);
-    }
-    snapshot.series.sort_by_key(|curve| {
-        run_order
-            .iter()
-            .position(|run| run == &curve.run_ref)
-            .unwrap_or(usize::MAX)
-    });
-    snapshot.real_range = match (snapshot.real_range, incoming.real_range) {
-        (Some(current), Some(incoming)) => AlignmentViewport::new(
-            current.start().min(incoming.start()),
-            current.end().max(incoming.end()),
-        )
-        .ok(),
-        (current @ Some(_), None) => current,
-        (None, incoming) => incoming,
-    };
 }
 
 fn merge_overview_snapshot(
@@ -1058,7 +856,6 @@ fn merge_overview_snapshot(
     ) {
         snapshot.viewport = viewport;
     }
-    snapshot.point_budget = snapshot.point_budget.min(incoming.point_budget);
     for curve in incoming.series {
         snapshot
             .series
@@ -1071,28 +868,18 @@ fn merge_overview_snapshot(
             .position(|run| run == &curve.run_ref)
             .unwrap_or(usize::MAX)
     });
-    snapshot.real_range = match (snapshot.real_range, incoming.real_range) {
-        (Some(current), Some(incoming)) => AlignmentViewport::new(
-            current.start().min(incoming.start()),
-            current.end().max(incoming.end()),
-        )
-        .ok(),
-        (current @ Some(_), None) => current,
-        (None, incoming) => incoming,
-    };
+    snapshot.real_range = union_range(snapshot.real_range, incoming.real_range);
 }
 
 fn invalidate_view_panels(view: &mut AnalysisView) {
-    view.timeline_extents.clear();
     for panel in &mut view.panels {
         panel.overview = None;
         panel.detail = None;
         panel.source_errors.clear();
         panel.overview_generation = None;
-        panel.requested_overview_budget = None;
         panel.overview_coverage.clear();
         panel.detail_generation = None;
-        panel.requested_detail_viewport = None;
+        panel.detail_request = None;
         panel.inspector = None;
         panel.inspector_generation = None;
         panel.inspector_errors.clear();
@@ -1112,24 +899,25 @@ fn select_panel(view: &mut AnalysisView, panel_id: &MetricPanelId) {
 }
 
 fn reset_selected_extent(view: &mut AnalysisView) {
-    view.timeline_extents.clear();
-    let Some(panel) = view
+    if view.panels.is_empty() {
+        view.navigation.clear_timeline();
+        return;
+    }
+    let selected = view
         .panels
         .iter()
-        .find(|panel| view.selected_panel_id.as_ref() == Some(&panel.panel_id))
-    else {
-        return;
-    };
-    let Some(extent) = panel
-        .overview
-        .as_ref()
-        .and_then(|snapshot| snapshot.real_range)
-    else {
-        return;
-    };
-    view.timeline_extents
-        .insert(panel.metric_key.clone(), extent);
-    view.navigation.set_timeline_home(extent);
+        .find(|panel| Some(&panel.panel_id) == view.selected_panel_id.as_ref());
+    let extent = |panel: &MetricPanel| panel.overview.as_ref()?.real_range;
+    if let Some(range) = selected.and_then(extent) {
+        view.navigation.set_timeline_home(range);
+    } else if view.navigation.brush().is_none()
+        && selected
+            .is_none_or(|panel| !panel.overview_coverage.is_empty() || panel.overview.is_some())
+        && let Some(range) = view.panels.iter().find_map(extent)
+    {
+        // An empty selection has no range of its own. Keep the other tracks usable.
+        view.navigation.set_timeline_home(range);
+    }
 }
 
 fn metric_row_height(height: f32) -> f32 {

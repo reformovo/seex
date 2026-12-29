@@ -1,14 +1,11 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::config::ConfiguredSource;
 use crate::data::CatalogSnapshot;
-#[cfg(all(feature = "desktop", target_os = "macos"))]
-use crate::data::worker::ReadKind;
 use crate::data::worker::{
-    Generation, ReadConcurrencyGate, ReadEvent, ReadEventReceiver, ReadRequest, ReadWorker,
-    WorkerClosed,
+    Generation, ReadConcurrencyGate, ReadEvent, ReadEventReceiver, ReadKind, ReadRequest,
+    ReadSnapshot, ReadWorker, WorkerClosed,
 };
 use crate::domain::DataSourceId;
 #[cfg(all(feature = "desktop", target_os = "macos"))]
@@ -36,10 +33,20 @@ pub struct ImportedSource {
     pub catalog: CatalogSnapshot,
 }
 
+impl ImportedSource {
+    pub fn contains_run(&self, run: &crate::domain::RunRef) -> bool {
+        self.source_id == run.source_id
+            && self.catalog.runs.iter().any(|candidate| {
+                candidate.project_id == run.project_id && candidate.run_id == run.run_id
+            })
+    }
+}
+
 struct SourceEntry {
     source: ImportedSource,
     worker: Option<ReadWorker>,
-    catalog_requests: HashMap<Generation, Option<ProjectId>>,
+    // A worker coalesces discovery by source. Superseded requests may never reply.
+    catalog_request: Option<(Generation, Option<ProjectId>)>,
 }
 
 /// Retains imported sources and bounds native reads across their workers.
@@ -58,18 +65,6 @@ impl Default for SourceRegistry {
 }
 
 impl SourceRegistry {
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
-    pub(crate) fn with_diagnostic_read_capacity(capacity: usize) -> Self {
-        assert!(
-            matches!(capacity, 1 | 2 | 4),
-            "diagnostic capacity must be 1, 2 or 4"
-        );
-        Self {
-            entries: Vec::new(),
-            gate: Arc::new(ReadConcurrencyGate::new(capacity)),
-        }
-    }
-
     #[cfg(all(feature = "test-support", target_os = "macos"))]
     pub(crate) fn shutdown_for_tests(&mut self) {
         for worker in self
@@ -110,12 +105,12 @@ impl SourceRegistry {
         {
             entry.source = source;
             entry.worker = None;
-            entry.catalog_requests.clear();
+            entry.catalog_request = None;
         } else {
             self.entries.push(SourceEntry {
                 source,
                 worker: None,
-                catalog_requests: HashMap::new(),
+                catalog_request: None,
             });
         }
         source_id
@@ -123,53 +118,6 @@ impl SourceRegistry {
 
     pub fn sources(&self) -> impl ExactSizeIterator<Item = &ImportedSource> {
         self.entries.iter().map(|entry| &entry.source)
-    }
-
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
-    pub(crate) fn queue_depths(&self) -> [usize; 3] {
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.worker.as_ref())
-            .fold([0; 3], |mut total, worker| {
-                let depths = worker.queue_depths();
-                total[0] += depths[0];
-                total[1] = total[1].max(depths[1]); // Shared gate, not per-worker capacity.
-                total[2] += depths[2];
-                total
-            })
-    }
-
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
-    pub(crate) fn queue_peaks(&self) -> [usize; 3] {
-        self.entries
-            .iter()
-            .filter_map(|e| e.worker.as_ref())
-            .fold([0; 3], |mut total, worker| {
-                let peak = worker.queue_peaks();
-                total[0] += peak[0]; // Sum of per-source maxima, not a simultaneous peak.
-                total[1] = total[1].max(peak[1]); // Shared gate.
-                total[2] += peak[2];
-                total
-            })
-    }
-
-    #[cfg(feature = "test-support")]
-    pub fn resource_snapshot(&self) -> crate::performance::ReadSchedulingSnapshot {
-        self.entries
-            .iter()
-            .filter_map(|entry| entry.worker.as_ref())
-            .map(ReadWorker::resource_snapshot)
-            .fold(
-                crate::performance::ReadSchedulingSnapshot::default(),
-                |mut total, snapshot| {
-                    total.concurrent_reads = total.concurrent_reads.max(snapshot.concurrent_reads);
-                    total.peak_concurrent_reads = total
-                        .peak_concurrent_reads
-                        .max(snapshot.peak_concurrent_reads);
-                    total.superseded_reads += snapshot.superseded_reads;
-                    total
-                },
-            )
     }
 
     pub fn source(&self, source_id: &DataSourceId) -> Option<&ImportedSource> {
@@ -239,15 +187,20 @@ impl SourceRegistry {
         let Some(worker) = entry.worker.as_ref() else {
             return Err(SourceRegistryError::Inactive(source_id.clone()));
         };
-        entry.source.status = SourceStatus::Loading;
         if let ReadRequest::Discover(discovery) = &mut request {
+            if entry
+                .catalog_request
+                .as_ref()
+                .is_some_and(|(pending, _)| *pending > generation)
+            {
+                return Ok(());
+            }
             if !entry.source.project_allowlist.is_empty() {
                 discovery.project_allowlist = Some(entry.source.project_allowlist.clone());
             }
+            entry.source.status = SourceStatus::Loading;
             entry.source.catalog.metric_keys.clear();
-            entry
-                .catalog_requests
-                .insert(generation, discovery.project_id.clone());
+            entry.catalog_request = Some((generation, discovery.project_id.clone()));
         }
         worker
             .submit(source_id.clone(), generation, request)
@@ -277,23 +230,28 @@ impl SourceRegistry {
         worker.cancel(source_id.clone(), generation, kind, metric_key);
     }
 
-    /// Reconciles one worker event into its source-specific health state.
-    pub fn apply_event(&mut self, event: &ReadEvent) {
+    /// Only the latest discovery controls the catalog and Source health. A
+    /// failed panel is reported by the panel coordinator, not a catalog outage.
+    pub fn apply_event(&mut self, event: &ReadEvent) -> bool {
         let Ok(entry) = self.entry_mut(&event.source_id) else {
-            return;
+            return false;
         };
-        let catalog_project = entry.catalog_requests.remove(&event.generation).flatten();
-        if let Ok(crate::data::worker::ReadSnapshot::Catalog(snapshot)) = &event.result {
-            merge_catalog(
-                &mut entry.source.catalog,
-                snapshot,
-                catalog_project.as_ref(),
-            );
+        let Some((generation, project)) = &entry.catalog_request else {
+            return false;
+        };
+        if event.kind != ReadKind::Catalog || event.generation != *generation {
+            return false;
         }
         entry.source.status = match &event.result {
-            Ok(_) => SourceStatus::Ready,
+            Ok(ReadSnapshot::Catalog(snapshot)) => {
+                merge_catalog(&mut entry.source.catalog, snapshot, project.as_ref());
+                SourceStatus::Ready
+            }
             Err(error) => SourceStatus::Failed(error.to_string()),
+            Ok(_) => return false,
         };
+        entry.catalog_request = None;
+        true
     }
 
     fn entry(&self, source_id: &DataSourceId) -> Option<&SourceEntry> {
@@ -473,29 +431,21 @@ mod tests {
         );
     }
 
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
-    #[test]
-    fn diagnostic_capacities_start_without_sources() {
-        for capacity in [1, 2, 4] {
-            let registry = SourceRegistry::with_diagnostic_read_capacity(capacity);
-            assert_eq!(registry.sources().len(), 0);
-            assert_eq!(registry.queue_depths(), [0; 3]);
-        }
-    }
-
-    #[cfg(all(feature = "test-support", target_os = "macos"))]
-    #[test]
-    #[should_panic(expected = "diagnostic capacity must be 1, 2 or 4")]
-    fn diagnostic_capacity_rejects_unsupported_value() {
-        SourceRegistry::with_diagnostic_read_capacity(3);
-    }
-
     #[test]
     fn events_update_only_their_matching_source_status() {
+        let root = tempfile::tempdir().unwrap();
         let mut registry = SourceRegistry::default();
-        let first = registry.configure(configured_source("first", Path::new("first")));
+        let first = registry.configure(configured_source("first", root.path()));
         let second = registry.configure(configured_source("second", Path::new("second")));
 
+        let _events = registry.activate(&first).unwrap();
+        registry
+            .submit(
+                &first,
+                Generation(1),
+                ReadRequest::Discover(Default::default()),
+            )
+            .unwrap();
         registry.apply_event(&ReadEvent {
             source_id: first.clone(),
             generation: Generation(1),
@@ -516,6 +466,43 @@ mod tests {
             registry.source(&second).map(|source| &source.status),
             Some(&SourceStatus::Dormant)
         );
+    }
+
+    #[test]
+    fn a_superseded_catalog_cannot_publish_stale_metric_choices() {
+        let root = tempfile::tempdir().unwrap();
+        let mut registry = SourceRegistry::default();
+        let id = registry.configure(configured_source("local", root.path()));
+        let _events = registry.activate(&id).unwrap();
+        for generation in [1, 2] {
+            registry
+                .submit(
+                    &id,
+                    Generation(generation),
+                    ReadRequest::Discover(Default::default()),
+                )
+                .unwrap();
+        }
+        let catalog = |generation, key: &str| ReadEvent {
+            source_id: id.clone(),
+            generation: Generation(generation),
+            kind: ReadKind::Catalog,
+            metric_key: None,
+            result: Ok(ReadSnapshot::Catalog(CatalogSnapshot {
+                projects: Vec::new(),
+                runs: Vec::new(),
+                metric_keys: vec![seex::MetricKey::from_string(key)],
+            })),
+        };
+        assert!(!registry.apply_event(&catalog(1, "old")));
+        let source = registry.source(&id).unwrap();
+        assert_eq!(source.status, SourceStatus::Loading);
+        assert!(source.catalog.metric_keys.is_empty());
+        assert!(registry.apply_event(&catalog(2, "current")));
+        assert!(!registry.apply_event(&catalog(1, "old")));
+        let source = registry.source(&id).unwrap();
+        assert_eq!(source.status, SourceStatus::Ready);
+        assert_eq!(source.catalog.metric_keys[0].as_str(), "current");
     }
 
     #[test]

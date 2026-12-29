@@ -1,26 +1,17 @@
-//! Native project and standalone Parquet storage for Seex.
-
-#![expect(
-    dead_code,
-    unused_imports,
-    reason = "private storage seams remain exercised by crate-local parity tests"
-)]
+//! Local DuckLake storage for Seex.
 
 pub mod bootstrap;
 pub mod config;
 mod lock;
-pub(crate) mod lttb;
 mod metric_query;
 mod project;
-mod query;
 pub mod rows;
 mod sampling;
+#[cfg(test)]
 mod schema;
 mod sql;
 pub mod time;
 pub mod write;
-
-use crate::model::metric::{MetricQuery, MetricQueryResult};
 
 pub use lock::RunWriterGuard;
 pub(crate) use lock::{CatalogWriteGuard, ProjectCreateGuard};
@@ -28,13 +19,6 @@ pub use metric_query::{ProjectMetricReader, percent_encode_metric_key};
 #[doc(hidden)]
 pub use project::ReadInterrupt;
 pub use project::{MetricWrite, ProjectConnection};
-pub use query::{ParquetMetricReader, ParquetSource, StandaloneMetricReader};
-pub use schema::{ColumnSchema, SchemaReport, validate_metric_point_schema};
-
-/// Common metric-series query interface for current storage inputs.
-pub trait MetricReader {
-    fn query_metric(&self, query: &MetricQuery) -> Result<MetricQueryResult, StorageError>;
-}
 
 /// Failures returned by Seex storage operations.
 #[derive(Debug, thiserror::Error)]
@@ -67,28 +51,12 @@ pub enum StorageError {
         #[source]
         source: duckdb::Error,
     },
-    #[error("Parquet source must not be empty")]
-    EmptySource,
     #[error("run id and metric key must not be empty")]
     InvalidIdentity,
-    #[error("metric query max_points is too large for DuckDB: {max_points}")]
-    QueryMaxPointsTooLarge { max_points: usize },
     #[error("invalid stored run status: {status}")]
     InvalidRunStatus { status: String },
     #[error("invalid stored timestamp for {field}: {millis}")]
     InvalidTimestamp { field: &'static str, millis: i64 },
-    #[error("metric_points is missing required column `{name}`")]
-    MissingColumn { name: &'static str },
-    #[error("metric_points contains duplicate column `{name}`")]
-    DuplicateColumn { name: String },
-    #[error("metric_points column `{name}` must be {expected}, found {actual}")]
-    IncompatibleColumnType {
-        name: &'static str,
-        expected: &'static str,
-        actual: String,
-    },
-    #[error("additive metric_points column `{name}` must be nullable")]
-    IncompatibleAdditiveColumn { name: String },
     #[error("DuckDB storage operation failed: {0}")]
     DuckDb(#[from] duckdb::Error),
 }

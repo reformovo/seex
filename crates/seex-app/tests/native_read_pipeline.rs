@@ -68,19 +68,11 @@ impl Fixture {
     }
 }
 
-fn fixture(backend: CatalogBackend, absolute_paths: bool) -> Result<Fixture, Box<dyn Error>> {
+fn fixture(absolute_paths: bool) -> Result<Fixture, Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     let config_dir = root.path().join(".seex");
     fs::create_dir(&config_dir)?;
-    let backend_name = match backend {
-        CatalogBackend::DuckDb => "duckdb",
-        CatalogBackend::Sqlite => "sqlite",
-    };
-    let catalog_name = match backend {
-        CatalogBackend::DuckDb => "catalog.ducklake",
-        CatalogBackend::Sqlite => "catalog.sqlite",
-    };
-    let catalog_relative = Path::new("custom").join(catalog_name);
+    let catalog_relative = Path::new("custom").join("catalog.sqlite");
     let data_relative = Path::new("custom").join("data");
     let catalog_path = root.path().join(&catalog_relative);
     let data_path = root.path().join(&data_relative);
@@ -97,14 +89,14 @@ fn fixture(backend: CatalogBackend, absolute_paths: bool) -> Result<Fixture, Box
     fs::write(
         config_dir.join("config.toml"),
         format!(
-            "schema_version = 1\ncatalog_backend = \"{backend_name}\"\n\
+            "schema_version = 1\ncatalog_backend = \"sqlite\"\n\
              catalog_path = \"{configured_catalog}\"\n\
              data_path = \"{configured_data}\"\n"
         ),
     )?;
 
     let client = Client::builder(root.path())
-        .catalog_backend(backend)
+        .catalog_backend(CatalogBackend::Sqlite)
         .catalog_path(catalog_path)
         .data_path(data_path)
         .metric_queue_capacity(65_536)
@@ -212,7 +204,6 @@ fn assert_backend_contract(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
 
     let overview_request = OverviewRequest {
         selection: fixture.selection(),
-        logical_width: 1,
     };
     let overview = match read(
         &worker,
@@ -224,7 +215,6 @@ fn assert_backend_contract(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
         ReadSnapshot::Overview(snapshot) => snapshot,
         other => return Err(format!("unexpected overview snapshot: {other:?}").into()),
     };
-    assert_eq!(overview.point_budget, 1024);
     assert_eq!(
         overview
             .real_range
@@ -232,7 +222,10 @@ fn assert_backend_contract(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
         Some((0, SOURCE_POINTS - 1))
     );
     assert_eq!(overview.series[0].source_row_count, SOURCE_POINTS as u64);
-    assert!(overview.series[0].returned_point_count <= 1024);
+    assert_eq!(
+        overview.series[0].returned_point_count,
+        seex::MAX_CHART_POINTS as u64
+    );
     assert!(overview.series[0].downsampled());
     assert_eq!(
         overview
@@ -270,20 +263,20 @@ fn assert_backend_contract(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
         ReadRequest::Detail(DetailRequest {
             selection: detail_selection.clone(),
             viewport: AlignmentViewport::new(0, SOURCE_POINTS - 1)?,
-            logical_width: 1,
         }),
     )? {
         ReadSnapshot::Detail(snapshot) => snapshot,
         other => return Err(format!("unexpected detail snapshot: {other:?}").into()),
     };
-    assert_eq!(full_detail.point_budget, 1024);
-    assert!(full_detail.series[0].returned_point_count <= 1024);
+    assert_eq!(
+        full_detail.series[0].returned_point_count,
+        seex::MAX_CHART_POINTS as u64
+    );
     assert!(full_detail.series[0].downsampled());
 
     let detail_request = DetailRequest {
         selection: detail_selection,
         viewport: AlignmentViewport::new(500, 1_500)?,
-        logical_width: 1,
     };
     let detail = match read(
         &worker,
@@ -295,24 +288,17 @@ fn assert_backend_contract(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
         ReadSnapshot::Detail(snapshot) => snapshot,
         other => return Err(format!("unexpected detail snapshot: {other:?}").into()),
     };
-    assert_eq!(detail.point_budget, full_detail.point_budget);
     assert_eq!(detail.series[0].source_row_count, 1_001);
-    assert!(detail.series[0].returned_point_count <= 1024);
-    #[cfg(feature = "test-support")]
-    {
-        let resources = detail.resource_snapshot();
-        assert_eq!(resources.requested_budget, 1024);
-        assert_eq!(resources.source_points, 1_001);
-        assert_eq!(
-            resources.returned_points,
-            detail.series[0].returned_point_count
-        );
-        assert_eq!(resources.snapshot_points, resources.returned_points);
-        assert_eq!(
-            resources.snapshot_bytes,
-            resources.snapshot_points * std::mem::size_of::<seex_plot::DataPoint>() as u64
-        );
-    }
+    assert_eq!(detail.series[0].returned_point_count, 1_001);
+    assert_eq!(
+        detail.series[0]
+            .chart_series
+            .as_ref()
+            .unwrap()
+            .points()
+            .len(),
+        1_001
+    );
     assert_eq!(
         detail.series[0]
             .chart_series
@@ -340,17 +326,17 @@ fn assert_backend_contract(fixture: &Fixture) -> Result<(), Box<dyn Error>> {
 #[test]
 fn sqlite_relative_and_absolute_paths_preserve_query_and_refresh_contracts()
 -> Result<(), Box<dyn Error>> {
-    let relative = fixture(CatalogBackend::Sqlite, false)?;
+    let relative = fixture(false)?;
     assert_backend_contract(&relative)?;
-    let sqlite = fixture(CatalogBackend::Sqlite, true)?;
+    let sqlite = fixture(true)?;
     assert_backend_contract(&sqlite)?;
     Ok(())
 }
 
 #[test]
 fn source_registry_reads_two_sqlite_sources_together() -> Result<(), Box<dyn Error>> {
-    let relative = fixture(CatalogBackend::Sqlite, false)?;
-    let sqlite = fixture(CatalogBackend::Sqlite, true)?;
+    let relative = fixture(false)?;
+    let sqlite = fixture(true)?;
     let mut registry = SourceRegistry::default();
     let relative_id = registry.configure(ConfiguredSource {
         alias: SourceAlias::new("relative").expect("test alias should be valid"),

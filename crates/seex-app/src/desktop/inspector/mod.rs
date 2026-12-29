@@ -33,7 +33,6 @@ pub(crate) struct BottomInspector {
     pub vertical_scroll: ScrollHandle,
     snapshot: Option<Arc<SessionSnapshot>>,
     interaction: InteractionSnapshot,
-    visible_runs: Vec<RunRef>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +59,6 @@ impl BottomInspector {
             vertical_scroll: ScrollHandle::new(),
             snapshot: None,
             interaction: InteractionSnapshot::default(),
-            visible_runs: Vec::new(),
         }
     }
 
@@ -68,11 +66,9 @@ impl BottomInspector {
         &mut self,
         snapshot: Arc<SessionSnapshot>,
         interaction: InteractionSnapshot,
-        visible_runs: Vec<RunRef>,
     ) {
         self.snapshot = Some(snapshot);
         self.interaction = interaction;
-        self.visible_runs = visible_runs;
     }
 }
 
@@ -220,28 +216,24 @@ impl BottomInspector {
             .active()
             .selected_panel_id
             .as_ref()
-            .and_then(|panel_id| session.views.active_panel(panel_id))
-            .cloned();
+            .and_then(|panel_id| session.views.active_panel(panel_id));
         let interaction = self.interaction.clone();
         let hover_cursor = interaction
             .ruler_hover
             .or_else(|| interaction.track_pointer_hover.map(|(_, axis)| axis));
-        let snapshot = panel.as_ref().and_then(|panel| panel.inspector.as_deref());
+        let snapshot = panel.and_then(|panel| panel.inspector.as_deref());
         let baseline = session.views.active().baseline.clone();
         let pinned = session.views.active().pinned_runs.clone();
-        let visible_runs = self.visible_runs.clone();
+        let visible_runs = session.chart_runs().cloned().collect::<Vec<_>>();
         let height = self.height;
         let sort = self.sort;
         let resizing = self.resize.is_some();
-        let body = if panel
-            .as_ref()
-            .is_some_and(|panel| panel.is_pending(ReadKind::Inspector))
+        let body = if panel.is_some_and(|panel| panel.is_pending(ReadKind::Inspector))
             && snapshot.is_none()
         {
             div().child("Loading metric summaries and objective evidence…")
         } else {
             let rows = panel
-                .as_ref()
                 .zip(snapshot)
                 .map_or_else(Vec::new, |(panel, snapshot)| {
                     inspector_rows(
@@ -249,6 +241,12 @@ impl BottomInspector {
                         snapshot,
                         InspectorRowsContext {
                             visible_runs: &visible_runs,
+                            selected: session
+                                .views
+                                .active()
+                                .navigation
+                                .brush()
+                                .map(|brush| brush.selected()),
                             baseline: baseline.as_ref(),
                             pinned: &pinned,
                             locked_axis: interaction.locked_cursor,

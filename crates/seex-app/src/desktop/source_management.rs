@@ -508,8 +508,7 @@ impl SourceManagement {
         cx.notify();
     }
 
-    #[cfg(feature = "test-support")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by GPUI black-box tests"))]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn is_open(&self) -> bool {
         self.sources.is_some() || self.workbench.is_some()
     }

@@ -1,11 +1,12 @@
-use chrono::{DateTime, Utc};
+use std::collections::HashSet;
 
+#[cfg(test)]
 use crate::model::metric::{MetricKey, MetricPoint, Step};
 use crate::model::run::{Run, RunId, RunStatus};
 use crate::model::types::ProjectId;
 use crate::storage::rows::{StoredRun, status_as_str};
-use crate::storage::time::{current_timestamp, timestamp_as_rfc3339};
-use crate::storage::{StorageError, percent_encode_metric_key};
+use crate::storage::time::{current_timestamp, timestamp_as_rfc3339, timestamp_from_millis};
+use crate::storage::{MetricWrite, StorageError, percent_encode_metric_key};
 
 pub struct NativeWriteStore<'connection> {
     connection: &'connection duckdb::Connection,
@@ -89,6 +90,7 @@ impl<'connection> NativeWriteStore<'connection> {
         stored.into_run()
     }
 
+    #[cfg(test)]
     pub fn log_metric_at_step(
         &self,
         run_id: &RunId,
@@ -98,70 +100,14 @@ impl<'connection> NativeWriteStore<'connection> {
     ) -> Result<MetricPoint, StorageError> {
         let timestamp = current_timestamp("timestamp")?;
         let ingested_at = current_timestamp("ingested_at")?;
-        self.log_metric_at_step_with_timestamps(
-            run_id,
-            metric_key,
-            step,
+        self.append_metric_batch(&[MetricWrite {
+            run_id: run_id.as_str().to_owned(),
+            metric_key: metric_key.as_str().to_owned(),
+            step: step.value(),
+            timestamp_millis: timestamp.timestamp_millis(),
             value_f64,
-            timestamp,
-            ingested_at,
-        )
-    }
-
-    pub fn log_metric_at_step_with_timestamps(
-        &self,
-        run_id: &RunId,
-        metric_key: &MetricKey,
-        step: Step,
-        value_f64: f64,
-        timestamp: DateTime<Utc>,
-        ingested_at: DateTime<Utc>,
-    ) -> Result<MetricPoint, StorageError> {
-        self.connection.execute_batch("BEGIN TRANSACTION")?;
-        let directory_result: Result<(), StorageError> = (|| {
-            self.connection.execute(
-                "INSERT INTO seex_metric_keys(metric_key)
-                 SELECT ? WHERE NOT EXISTS (SELECT 1 FROM seex_metric_keys WHERE metric_key = ?)",
-                [metric_key.as_str(), metric_key.as_str()],
-            )?;
-            self.connection.execute(
-                "INSERT INTO seex_series_directory(run_id, metric_key, status)
-                 SELECT ?, ?, 'pending' WHERE NOT EXISTS (
-                     SELECT 1 FROM seex_series_directory WHERE run_id = ? AND metric_key = ?
-                 )",
-                [
-                    run_id.as_str(),
-                    metric_key.as_str(),
-                    run_id.as_str(),
-                    metric_key.as_str(),
-                ],
-            )?;
-            Ok(())
-        })();
-        if let Err(error) = directory_result {
-            let _ = self.connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        self.connection.execute_batch("COMMIT")?;
-        self.connection.execute(
-            "INSERT INTO dl.metric_points
-                 (run_id, metric_key, metric_key_encoded, step, timestamp, value_f64, ingested_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (
-                run_id.as_str(),
-                metric_key.as_str(),
-                percent_encode_metric_key(metric_key.as_str()),
-                step.value(),
-                timestamp_as_rfc3339(timestamp),
-                value_f64,
-                timestamp_as_rfc3339(ingested_at),
-            ),
-        )?;
-        self.connection.execute(
-            "UPDATE seex_series_directory SET status = 'published'
-             WHERE run_id = ? AND metric_key = ? AND status = 'pending'",
-            [run_id.as_str(), metric_key.as_str()],
-        )?;
+            ingested_at_millis: ingested_at.timestamp_millis(),
+        }])?;
         Ok(MetricPoint {
             run_id: run_id.clone(),
             metric_key: metric_key.clone(),
@@ -170,6 +116,77 @@ impl<'connection> NativeWriteStore<'connection> {
             value_f64,
             ingested_at,
         })
+    }
+
+    pub(super) fn append_metric_batch(&self, rows: &[MetricWrite]) -> Result<(), StorageError> {
+        let connection = self.connection;
+        let series = rows
+            .iter()
+            .map(|row| (row.run_id.as_str(), row.metric_key.as_str()))
+            .collect::<HashSet<_>>();
+
+        // DuckLake and the SQLite directory commit separately. If a writer
+        // stops in between, the next writer reconciles pending entries.
+        let transaction = connection.unchecked_transaction()?;
+        for (run_id, metric_key) in &series {
+            transaction.execute(
+                "INSERT INTO seex_metric_keys(metric_key)
+                     SELECT ? WHERE NOT EXISTS (
+                         SELECT 1 FROM seex_metric_keys WHERE metric_key = ?
+                     )",
+                [metric_key, metric_key],
+            )?;
+            transaction.execute(
+                "INSERT INTO seex_series_directory(run_id, metric_key, status)
+                     SELECT ?, ?, 'pending' WHERE NOT EXISTS (
+                         SELECT 1 FROM seex_series_directory WHERE run_id = ? AND metric_key = ?
+                     )",
+                [run_id, metric_key, run_id, metric_key],
+            )?;
+        }
+        transaction.commit()?;
+
+        let mut appender = connection.appender_with_columns_to_catalog_and_db(
+            "metric_points",
+            "dl",
+            "main",
+            &[
+                "run_id",
+                "metric_key",
+                "metric_key_encoded",
+                "step",
+                "timestamp",
+                "value_f64",
+                "ingested_at",
+            ],
+        )?;
+        for row in rows {
+            let timestamp = timestamp_from_millis("timestamp", row.timestamp_millis)?;
+            let ingested_at = timestamp_from_millis("ingested_at", row.ingested_at_millis)?;
+            let encoded_key = percent_encode_metric_key(&row.metric_key);
+            appender.append_row(duckdb::params![
+                row.run_id.as_str(),
+                row.metric_key.as_str(),
+                encoded_key.as_str(),
+                row.step,
+                timestamp_as_rfc3339(timestamp),
+                row.value_f64,
+                timestamp_as_rfc3339(ingested_at),
+            ])?;
+        }
+        appender.flush()?;
+        drop(appender);
+
+        let transaction = connection.unchecked_transaction()?;
+        for (run_id, metric_key) in series {
+            transaction.execute(
+                "UPDATE seex_series_directory SET status = 'published'
+                 WHERE run_id = ? AND metric_key = ? AND status = 'pending'",
+                [run_id, metric_key],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn rebuild_metric_aggregates_for_run(&self, run_id: &RunId) -> Result<(), StorageError> {
@@ -184,7 +201,7 @@ impl<'connection> NativeWriteStore<'connection> {
                   min_value_f64, max_value_f64)
              SELECT run_id, metric_key, count(*), max(step),
                     -- SQLite cannot persist IEEE non-finite values in scalar
-                    -- columns; chart diagnostics still inspect the source rows.
+                    -- columns. The observations themselves remain unchanged.
                     CASE WHEN isfinite(arg_max(value_f64, step))
                          THEN arg_max(value_f64, step) ELSE 0.0 END,
                     CASE WHEN isfinite(min(value_f64))

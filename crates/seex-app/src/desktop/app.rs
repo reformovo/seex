@@ -53,12 +53,6 @@ mod test_support;
 #[path = "tests/mod.rs"]
 mod tests;
 
-#[cfg(feature = "test-support")]
-#[path = "native_profile.rs"]
-mod native_profile;
-#[cfg(feature = "test-support")]
-pub(super) use native_profile::run as run_native_profile;
-
 pub(super) use assets::ViewerAssets;
 use inspector::*;
 use interaction::WorkbenchInteraction;
@@ -215,9 +209,8 @@ impl ViewerApp {
             });
         })
         .detach();
-        cx.observe_in(&app.project_sidebar, window, |this, _, window, cx| {
+        cx.observe(&app.project_sidebar, |this, _, cx| {
             this.sync_child_snapshots(cx);
-            this.sync_workspace_width(window, cx);
             cx.notify();
         })
         .detach();
@@ -229,11 +222,7 @@ impl ViewerApp {
             },
         )
         .detach();
-        cx.observe_in(&app.workspace, window, |this, _, window, cx| {
-            this.sync_workspace_width(window, cx);
-            cx.notify();
-        })
-        .detach();
+        cx.observe(&app.workspace, |_, _, cx| cx.notify()).detach();
         cx.subscribe(
             &app.workspace,
             |this, _, event: &AnalysisWorkspaceEvent, cx| {
@@ -283,18 +272,28 @@ impl ViewerApp {
             cx.notify();
         })
         .detach();
-        cx.observe_window_bounds(window, |this, window, cx| {
-            this.sync_workspace_width(window, cx);
-        })
-        .detach();
         cx.subscribe(&app.session, |_, _, event: &WorkbenchSessionEvent, cx| {
-            let event = event.clone();
+            let event = *event;
             let viewer = cx.entity().downgrade();
             cx.defer(move |cx| {
-                let _ = viewer.update(cx, |viewer, cx| {
-                    viewer.handle_import_autosave_event(&event, cx);
-                    viewer.handle_close_autosave_event(&event, cx);
-                    viewer.handle_session_event(event, cx);
+                let _ = viewer.update(cx, |viewer, cx| match event {
+                    WorkbenchSessionEvent::CurvesChanged => {
+                        viewer.workspace.update(cx, |workspace, cx| {
+                            workspace.defer_metric_repaint(cx);
+                        })
+                    }
+                    WorkbenchSessionEvent::CatalogLoaded => {
+                        if viewer.inspector_visible(cx) {
+                            viewer.request_inspector(cx);
+                        }
+                    }
+                    WorkbenchSessionEvent::AutosaveFinished {
+                        revision,
+                        succeeded,
+                    } => {
+                        viewer.handle_import_autosave_event(revision, succeeded, cx);
+                        viewer.handle_close_autosave_event(revision, succeeded, cx);
+                    }
                 });
             });
         })
@@ -334,7 +333,6 @@ impl ViewerApp {
             }
         }
         app.sync_child_snapshots(cx);
-        app.sync_workspace_width(window, cx);
         app
     }
 
@@ -348,7 +346,6 @@ impl ViewerApp {
         let sidebar_width = self.sidebar_width(cx);
         let inspector_visible = self.inspector_visible(cx);
         let interaction = self.interaction_snapshot(cx);
-        let visible_runs = self.active_visible_runs(cx);
         self.analysis_view_bar.update(cx, |bar, _| {
             bar.sync(session.clone(), sidebar_visible, inspector_visible);
         });
@@ -356,22 +353,20 @@ impl ViewerApp {
             sidebar.sync(session.clone(), interaction.clone());
         });
         self.bottom_inspector.update(cx, |inspector, _| {
-            inspector.sync(session.clone(), interaction.clone(), visible_runs.clone());
+            inspector.sync(session.clone(), interaction.clone());
         });
         let available_metrics = self.available_metric_keys(cx);
-        let scheduled = self.workspace.update(cx, |workspace, cx| {
+        self.workspace.update(cx, |workspace, cx| {
             workspace.sync(
                 session,
                 interaction,
-                visible_runs,
                 available_metrics,
                 sidebar_visible,
                 sidebar_width,
             );
             workspace.sync_track_charts(cx);
-            workspace.reconcile_track_schedule(cx)
         });
-        self.submit_scheduled_panel_reads(&scheduled, cx);
+        self.request_panel_curves(cx);
         let layout = ViewerLayoutState {
             project_sidebar_visible: sidebar_visible,
             project_sidebar_width: f32::from(sidebar_width),
@@ -397,26 +392,8 @@ impl ViewerApp {
                 sidebar.sync(session.clone(), interaction.clone());
             });
         }
-        let visible_runs = self.active_visible_runs(cx);
         self.bottom_inspector.update(cx, |inspector, _| {
-            inspector.sync(session, interaction, visible_runs);
-        });
-    }
-
-    fn sync_workspace_width(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let theme = ViewerTheme::for_appearance(window.appearance());
-        let project_width = if self.sidebar_visible(cx) {
-            self.sidebar_width(cx)
-        } else {
-            gpui::px(0.)
-        };
-        let metric_width = self.workspace.read(cx).metric_sidebar_width(theme);
-        let logical_width = f32::from(
-            (window.viewport_size().width - project_width - metric_width).max(gpui::px(1.)),
-        );
-        let physical_width = (logical_width * window.scale_factor()).ceil().max(1.) as u32;
-        self.workspace.update(cx, |workspace, cx| {
-            workspace.update_overview_widths(logical_width, physical_width, cx);
+            inspector.sync(session, interaction);
         });
     }
 
@@ -926,16 +903,10 @@ impl ViewerApp {
 
     fn handle_import_autosave_event(
         &mut self,
-        event: &WorkbenchSessionEvent,
+        revision: u64,
+        succeeded: bool,
         cx: &mut Context<Self>,
     ) {
-        let WorkbenchSessionEvent::AutosaveFinished {
-            revision,
-            succeeded,
-        } = event
-        else {
-            return;
-        };
         let Some(target) = self.pending_import_flush_revision else {
             return;
         };
@@ -948,7 +919,7 @@ impl ViewerApp {
             self.report_source_error(error, cx);
             return;
         }
-        if *revision < target {
+        if revision < target {
             return;
         }
         let next_revision = self
@@ -986,16 +957,10 @@ impl ViewerApp {
 
     fn handle_close_autosave_event(
         &mut self,
-        event: &WorkbenchSessionEvent,
+        revision: u64,
+        succeeded: bool,
         cx: &mut Context<Self>,
     ) {
-        let WorkbenchSessionEvent::AutosaveFinished {
-            revision,
-            succeeded,
-        } = event
-        else {
-            return;
-        };
         let Some(target_revision) = self.pending_close_flush_revision else {
             return;
         };
@@ -1008,7 +973,7 @@ impl ViewerApp {
             );
             return;
         }
-        if *revision < target_revision {
+        if revision < target_revision {
             return;
         }
         let next_revision = self

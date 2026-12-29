@@ -269,24 +269,6 @@ pub(super) fn wait_for_viewer(
     panic!("viewer state did not arrive before the test deadline");
 }
 
-pub(super) fn wait_for_viewer_with_app(
-    window: WindowHandle<ViewerApp>,
-    cx: &VisualTestContext,
-    condition: impl Fn(&ViewerApp, &App) -> bool,
-) {
-    for _ in 0..1_000 {
-        cx.run_until_parked();
-        let ready = window
-            .read_with(cx, |viewer, cx| condition(viewer, cx))
-            .expect("viewer should remain open");
-        if ready {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    panic!("viewer state did not arrive before the test deadline");
-}
-
 pub(super) fn first_panel_detail_is_settled(viewer: &ViewerApp, cx: &App) -> bool {
     let snapshot = viewer.session_snapshot(cx);
     let Some(panel) = snapshot.views.active().panels.first() else {
@@ -335,7 +317,6 @@ pub(super) fn zoom_session_navigation(
     });
     let session = viewer.session_snapshot(cx);
     let interaction = viewer.interaction_snapshot(cx);
-    let visible_runs = viewer.active_visible_runs(cx);
     let available_metrics = viewer.available_metric_keys(cx);
     let sidebar_visible = viewer.sidebar_visible(cx);
     let sidebar_width = viewer.sidebar_width(cx);
@@ -343,7 +324,6 @@ pub(super) fn zoom_session_navigation(
         workspace.sync(
             session,
             interaction,
-            visible_runs,
             available_metrics,
             sidebar_visible,
             sidebar_width,

@@ -5,16 +5,15 @@ use crate::desktop::{
     ToggleMetricSidebar, ToggleProjectSidebar, UseStep, ZoomIn, ZoomOut,
 };
 use gpui::{App, Context, Window};
-use seex::MetricKey;
-use seex::{AlignmentAxis, AlignmentViewport};
+use seex::{AlignmentAxis, MetricKey};
 
-use crate::domain::RunRef;
+use crate::domain::{RunRef, SelectionError};
 use crate::workbench::ProjectRef;
 use crate::workbench::panel_reads::{AnalysisViewId, MetricPanelId};
 
 use super::ViewerApp;
 use super::project_sidebar::ProjectPlacement;
-use super::session::WorkbenchSession;
+use super::session::{SessionSnapshot, WorkbenchSession};
 
 #[derive(Clone, Debug)]
 pub(crate) enum WorkbenchCommand {
@@ -43,8 +42,6 @@ pub(crate) enum WorkbenchCommand {
         selected: bool,
     },
     SelectMetric(MetricKey),
-    #[allow(dead_code, reason = "used by test-support and native diagnostics")]
-    SelectMetrics(Vec<MetricKey>),
     SelectPanel(MetricPanelId),
     RemoveMetric(MetricPanelId),
     ResizeMetric {
@@ -60,8 +57,6 @@ pub(crate) enum WorkbenchCommand {
     PanViewport(f64),
     ResizeBrushStart(f64),
     ResizeBrushEnd(f64),
-    SetTimelineHome(AlignmentViewport),
-    ClearTimeline,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -69,168 +64,118 @@ pub(crate) struct CommandEffect {
     pub changed: bool,
     pub active_view_changed: bool,
     pub selected_panel_changed: bool,
-    pub selected: Option<bool>,
-    pub panel_id: Option<MetricPanelId>,
+    pub visible_runs_changed: bool,
 }
 
 impl WorkbenchSession {
-    fn apply_metric_selection(
-        &mut self,
-        metric_keys: impl IntoIterator<Item = MetricKey>,
-    ) -> CommandEffect {
-        let previous = self.views.active().selected_panel_id.clone();
-        let previous_len = self.views.active().panels.len();
-        let panel_id = self
-            .views
-            .select_active_metrics(metric_keys)
-            .last()
-            .cloned();
-        let selected_panel_changed = panel_id.as_ref() != previous.as_ref();
-        CommandEffect {
-            changed: selected_panel_changed || self.views.active().panels.len() != previous_len,
-            selected_panel_changed,
-            panel_id,
-            ..CommandEffect::default()
+    pub(crate) fn apply_command(&mut self, command: WorkbenchCommand) -> CommandEffect {
+        let before = self.snapshot();
+        match self.update_views(command, &before) {
+            Ok(true) => {}
+            Ok(false) => return CommandEffect::default(),
+            Err(error) => {
+                self.transient_error = Some(error.to_string());
+                return CommandEffect::default();
+            }
         }
+        // A pin, baseline or archive action can change the selection too. Compare
+        // the actual Views rather than predicting side effects for every command.
+        let previous = before.views.active();
+        let current = self.views.active();
+        let active_view_changed = previous.view_id != current.view_id;
+        let effect = CommandEffect {
+            changed: true,
+            active_view_changed,
+            selected_panel_changed: !active_view_changed
+                && previous.selected_panel_id != current.selected_panel_id,
+            visible_runs_changed: !active_view_changed
+                && before
+                    .views
+                    .active_visible_runs()
+                    .ne(self.views.active_visible_runs()),
+        };
+        self.persistence_dirty = true;
+        self.publish_semantic_snapshot();
+        effect
     }
 
-    pub(crate) fn apply_command(&mut self, command: WorkbenchCommand) -> CommandEffect {
-        let selection = self.snapshot();
-        let effect = match command {
+    fn update_views(
+        &mut self,
+        command: WorkbenchCommand,
+        selection: &SessionSnapshot,
+    ) -> Result<bool, SelectionError> {
+        let check_capacity = |runs: &[RunRef]| {
+            selection
+                .has_capacity_for_runs(runs)
+                .then_some(())
+                .ok_or(SelectionError::RunLimit)
+        };
+        Ok(match command {
             WorkbenchCommand::CreateView => {
-                self.deactivate_active_view();
+                self.clear_active_reads();
                 self.views.create_empty();
-                CommandEffect {
-                    changed: true,
-                    active_view_changed: true,
-                    ..CommandEffect::default()
-                }
+                true
             }
             WorkbenchCommand::DuplicateActiveView => {
-                self.deactivate_active_view();
+                self.clear_active_reads();
                 self.views.duplicate_active();
-                CommandEffect {
-                    changed: true,
-                    active_view_changed: true,
-                    ..CommandEffect::default()
-                }
+                true
             }
             WorkbenchCommand::ActivateView(view_id) => {
-                if self.views.active().view_id == view_id {
-                    CommandEffect::default()
-                } else {
-                    self.deactivate_active_view();
-                    let changed = self.views.activate(&view_id);
-                    CommandEffect {
-                        changed,
-                        active_view_changed: changed,
-                        ..CommandEffect::default()
-                    }
+                if self.views.active().view_id == view_id
+                    || !self
+                        .views
+                        .views()
+                        .iter()
+                        .any(|view| view.view_id == view_id)
+                {
+                    return Ok(false);
                 }
+                self.clear_active_reads();
+                self.views.activate(&view_id)
             }
             WorkbenchCommand::CloseView(view_id) => {
-                let active_view_changed = self.views.active().view_id == view_id;
-                if active_view_changed {
-                    self.deactivate_active_view();
+                if self.views.active().view_id == view_id {
+                    self.clear_active_reads();
                 }
-                let changed = self.views.close(&view_id);
-                CommandEffect {
-                    changed,
-                    active_view_changed: changed && active_view_changed,
-                    ..CommandEffect::default()
-                }
+                self.views.close(&view_id)
             }
-            WorkbenchCommand::RenameView { view_id, name } => CommandEffect {
-                changed: self.views.rename(&view_id, &name),
-                active_view_changed: false,
-                ..CommandEffect::default()
-            },
+            WorkbenchCommand::RenameView { view_id, name } => self.views.rename(&view_id, &name),
             WorkbenchCommand::ToggleRun(run) => {
                 let has_capacity = self.views.active().runs.contains(&run)
                     || selection.has_capacity_for_runs(std::slice::from_ref(&run));
-                match self.views.toggle_active_run(run, has_capacity) {
-                    Ok(selected) => {
-                        self.transient_error = None;
-                        CommandEffect {
-                            changed: true,
-                            selected: Some(selected),
-                            ..CommandEffect::default()
-                        }
-                    }
-                    Err(error) => {
-                        self.transient_error = Some(error.to_string());
-                        CommandEffect::default()
-                    }
-                }
+                self.views.toggle_active_run(run, has_capacity)?;
+                self.transient_error = None;
+                true
             }
             WorkbenchCommand::SetBaseline(baseline) => {
-                let changed = self.views.active().baseline != baseline;
-                let has_capacity = baseline
-                    .as_ref()
-                    .is_none_or(|run| selection.has_capacity_for_runs(std::slice::from_ref(run)));
-                if !has_capacity {
-                    self.transient_error =
-                        Some(crate::domain::SelectionError::RunLimit.to_string());
-                    CommandEffect::default()
-                } else {
-                    if let Some(run) = &baseline {
-                        self.views.restore_run(run);
-                    }
-                    match self.views.set_active_baseline(baseline, true) {
-                        Ok(()) => {
-                            self.transient_error = None;
-                            CommandEffect {
-                                changed,
-                                ..CommandEffect::default()
-                            }
-                        }
-                        Err(error) => {
-                            self.transient_error = Some(error.to_string());
-                            CommandEffect::default()
-                        }
-                    }
+                if let Some(run) = &baseline {
+                    check_capacity(std::slice::from_ref(run))?;
+                    self.views.restore_run(run);
                 }
+                self.views.set_active_baseline(baseline, true)?;
+                self.transient_error = None;
+                true
             }
             WorkbenchCommand::TogglePinnedRun(run) => {
-                let adding = !self.views.active().pinned_runs.contains(&run);
-                let has_capacity =
-                    !adding || selection.has_capacity_for_runs(std::slice::from_ref(&run));
-                if !has_capacity {
-                    self.transient_error =
-                        Some(crate::domain::SelectionError::RunLimit.to_string());
-                    CommandEffect::default()
-                } else {
-                    if adding {
-                        self.views.restore_run(&run);
-                    }
-                    match self.views.toggle_active_pinned_run(run, true) {
-                        Ok(selected) => CommandEffect {
-                            changed: true,
-                            selected: Some(selected),
-                            ..CommandEffect::default()
-                        },
-                        Err(error) => {
-                            self.transient_error = Some(error.to_string());
-                            CommandEffect::default()
-                        }
-                    }
+                if !self.views.active().pinned_runs.contains(&run) {
+                    check_capacity(std::slice::from_ref(&run))?;
+                    self.views.restore_run(&run);
                 }
+                self.views.toggle_active_pinned_run(run, true)?;
+                true
             }
             WorkbenchCommand::SetRunArchived { run, archived } => {
-                let was_archived = self.views.archived_runs().contains(&run);
+                if self.views.archived_runs().contains(&run) == archived {
+                    return Ok(false);
+                }
                 if archived {
                     self.views.archive_run(run);
-                } else if selection.has_capacity_for_runs(std::slice::from_ref(&run)) {
-                    self.views.restore_run(&run);
                 } else {
-                    self.transient_error =
-                        Some(crate::domain::SelectionError::RunLimit.to_string());
-                    return CommandEffect::default();
+                    check_capacity(std::slice::from_ref(&run))?;
+                    self.views.restore_run(&run);
                 }
-                CommandEffect {
-                    changed: was_archived != archived,
-                    ..CommandEffect::default()
-                }
+                true
             }
             WorkbenchCommand::SetProjectPlacement { project, placement } => {
                 match placement {
@@ -241,132 +186,59 @@ impl WorkbenchSession {
                     }
                     ProjectPlacement::Archived => self.views.archive_project(project),
                 }
-                CommandEffect {
-                    changed: true,
-                    ..CommandEffect::default()
-                }
+                true
             }
             WorkbenchCommand::ToggleProjectExpanded(project) => {
                 self.views.toggle_project_expanded(project);
-                CommandEffect {
-                    changed: true,
-                    ..CommandEffect::default()
-                }
+                true
             }
             WorkbenchCommand::SetProjectRuns { runs, selected } => {
-                if selected && !selection.has_capacity_for_runs(&runs) {
-                    self.transient_error =
-                        Some(crate::domain::SelectionError::RunLimit.to_string());
-                    return CommandEffect::default();
+                if selected {
+                    check_capacity(&runs)?;
                 }
                 let mut changed = false;
                 for run in runs {
-                    if self.views.active().runs.contains(&run) == selected {
-                        continue;
-                    }
-                    match self.views.toggle_active_run(run, true) {
-                        Ok(_) => changed = true,
-                        Err(error) => {
-                            self.transient_error = Some(error.to_string());
-                            break;
-                        }
+                    if self.views.active().runs.contains(&run) != selected {
+                        self.views.toggle_active_run(run, true)?;
+                        changed = true;
                     }
                 }
-                CommandEffect {
-                    changed,
-                    selected: changed.then_some(selected),
-                    ..CommandEffect::default()
-                }
+                changed
             }
-            WorkbenchCommand::SelectMetric(metric_key) => self.apply_metric_selection([metric_key]),
-            WorkbenchCommand::SelectMetrics(metric_keys) => {
-                self.apply_metric_selection(metric_keys)
+            WorkbenchCommand::SelectMetric(metric_key) => {
+                let id = self.views.select_active_metric(metric_key);
+                selection.views.active().selected_panel_id.as_ref() != Some(&id)
             }
-            WorkbenchCommand::SelectPanel(panel_id) => {
-                let previous = self.views.active().selected_panel_id.clone();
-                let changed = self.views.select_active_panel(&panel_id);
-                CommandEffect {
-                    changed,
-                    selected_panel_changed: changed
-                        && self.views.active().selected_panel_id.as_ref() != previous.as_ref(),
-                    panel_id: Some(panel_id),
-                    ..CommandEffect::default()
-                }
+            WorkbenchCommand::SelectPanel(panel_id) => self.views.select_active_panel(&panel_id),
+            WorkbenchCommand::RemoveMetric(panel_id) => self.views.remove_active_panel(&panel_id),
+            WorkbenchCommand::ResizeMetric { panel_id, height } => {
+                self.views.set_active_panel_height(&panel_id, height)
             }
-            WorkbenchCommand::RemoveMetric(panel_id) => {
-                let previous = self.views.active().selected_panel_id.clone();
-                let changed = self.views.remove_active_panel(&panel_id);
-                CommandEffect {
-                    changed,
-                    selected_panel_changed: changed
-                        && self.views.active().selected_panel_id != previous,
-                    panel_id: Some(panel_id),
-                    ..CommandEffect::default()
-                }
-            }
-            WorkbenchCommand::ResizeMetric { panel_id, height } => CommandEffect {
-                changed: self.views.set_active_panel_height(&panel_id, height),
-                panel_id: Some(panel_id),
-                ..CommandEffect::default()
-            },
             WorkbenchCommand::SelectAxis(axis) => {
-                let changed = self.views.active().navigation.axis() != axis;
-                if changed {
-                    self.views.clear_active_timeline_extents();
-                    self.views.active_mut().navigation.select_axis(axis);
+                if self.views.active().navigation.axis() == axis {
+                    return Ok(false);
                 }
-                CommandEffect {
-                    changed,
-                    ..CommandEffect::default()
-                }
+                self.clear_active_reads();
+                self.views.active_mut().navigation.select_axis(axis);
+                true
             }
-            WorkbenchCommand::ResetViewport => CommandEffect {
-                changed: self.views.active_mut().navigation.reset_view(),
-                ..CommandEffect::default()
-            },
-            WorkbenchCommand::ZoomViewport { anchor, factor } => CommandEffect {
-                changed: self.views.active_mut().navigation.zoom_at(anchor, factor),
-                ..CommandEffect::default()
-            },
-            WorkbenchCommand::PanViewport(delta) => CommandEffect {
-                changed: self.views.active_mut().navigation.pan_by(delta),
-                ..CommandEffect::default()
-            },
-            WorkbenchCommand::ResizeBrushStart(position) => CommandEffect {
-                changed: self.views.active_mut().navigation.resize_start(position),
-                ..CommandEffect::default()
-            },
-            WorkbenchCommand::ResizeBrushEnd(position) => CommandEffect {
-                changed: self.views.active_mut().navigation.resize_end(position),
-                ..CommandEffect::default()
-            },
-            WorkbenchCommand::SetTimelineHome(viewport) => {
-                self.views
-                    .active_mut()
-                    .navigation
-                    .set_timeline_home(viewport);
-                CommandEffect {
-                    changed: true,
-                    ..CommandEffect::default()
-                }
+            WorkbenchCommand::ResetViewport => self.views.active_mut().navigation.reset_view(),
+            WorkbenchCommand::ZoomViewport { anchor, factor } => {
+                self.views.active_mut().navigation.zoom_at(anchor, factor)
             }
-            WorkbenchCommand::ClearTimeline => {
-                let changed = self.views.active().navigation.brush().is_some();
-                self.views.active_mut().navigation.clear_timeline();
-                CommandEffect {
-                    changed,
-                    ..CommandEffect::default()
-                }
+            WorkbenchCommand::PanViewport(delta) => {
+                self.views.active_mut().navigation.pan_by(delta)
             }
-        };
-        if effect.changed {
-            self.persistence_dirty = true;
-            self.publish_semantic_snapshot();
-        }
-        effect
+            WorkbenchCommand::ResizeBrushStart(position) => {
+                self.views.active_mut().navigation.resize_start(position)
+            }
+            WorkbenchCommand::ResizeBrushEnd(position) => {
+                self.views.active_mut().navigation.resize_end(position)
+            }
+        })
     }
 
-    fn deactivate_active_view(&mut self) {
+    fn clear_active_reads(&mut self) {
         let view_id = self.views.active().view_id.clone();
         let cancellations = self.panel_reads.deactivate_view(&view_id);
         self.cancel_planned_reads(cancellations);
@@ -419,60 +291,25 @@ impl ViewerApp {
         }
         if effect.active_view_changed {
             self.sync_active_view_workspace(cx);
+        }
+        if effect.active_view_changed || effect.visible_runs_changed {
+            // CatalogLoaded will also refresh the Inspector with the new Run list.
             self.refresh_catalog(cx);
         }
+        if effect.selected_panel_changed {
+            self.cancel_unselected_inspectors(cx);
+        }
         match command {
-            WorkbenchCommand::ToggleRun(_) => {
-                if effect.selected == Some(true) {
-                    self.refresh_catalog(cx);
-                    self.request_missing_panel_curves(cx);
-                }
-                if self.inspector_visible(cx) {
-                    self.request_inspector(cx);
-                }
-            }
-            WorkbenchCommand::SetBaseline(_)
-            | WorkbenchCommand::TogglePinnedRun(_)
-            | WorkbenchCommand::SetRunArchived { .. } => {
-                self.request_missing_panel_curves(cx);
-                if self.inspector_visible(cx) {
-                    self.request_inspector(cx);
-                }
-            }
-            WorkbenchCommand::SetProjectRuns { selected, .. } => {
-                if *selected {
-                    self.refresh_catalog(cx);
-                    self.request_missing_panel_curves(cx);
-                }
-                if self.inspector_visible(cx) {
-                    self.request_inspector(cx);
-                }
-            }
-            WorkbenchCommand::SelectMetric(_) | WorkbenchCommand::SelectMetrics(_) => {
-                let Some(_) = effect.panel_id else {
-                    return;
-                };
-                self.cancel_unselected_inspectors(cx);
+            WorkbenchCommand::SelectMetric(_) => {
                 self.workspace.update(cx, |workspace, cx| {
                     workspace.reset_metric_track_schedule(cx);
                 });
-                if self.inspector_visible(cx) {
-                    self.request_inspector(cx);
-                }
             }
             WorkbenchCommand::SelectPanel(_) => {
-                let Some(_) = effect.panel_id.as_ref() else {
-                    return;
-                };
-                if effect.selected_panel_changed {
-                    self.cancel_unselected_inspectors(cx);
-                    self.request_overview(cx);
-                }
                 self.bottom_inspector.update(cx, |inspector, cx| {
                     inspector.visible = true;
                     cx.notify();
                 });
-                self.request_inspector(cx);
             }
             WorkbenchCommand::RemoveMetric(panel_id) => {
                 self.cancel_removed_panel_reads(cx);
@@ -482,28 +319,6 @@ impl ViewerApp {
                     workspace.track_hovers.remove(panel_id);
                     cx.notify();
                 });
-                if effect.selected_panel_changed {
-                    self.cancel_unselected_inspectors(cx);
-                }
-                let session = self.session_snapshot(cx);
-                if let Some(home) = session
-                    .views
-                    .active()
-                    .timeline_extents
-                    .values()
-                    .copied()
-                    .reduce(|left, right| {
-                        AlignmentViewport::new(
-                            left.start().min(right.start()),
-                            left.end().max(right.end()),
-                        )
-                        .expect("valid panel extents must have a valid union")
-                    })
-                {
-                    self.dispatch_workbench_command(WorkbenchCommand::SetTimelineHome(home), cx);
-                } else {
-                    self.dispatch_workbench_command(WorkbenchCommand::ClearTimeline, cx);
-                }
             }
             WorkbenchCommand::ResizeMetric { panel_id, .. } => {
                 let session = self.session_snapshot(cx);
@@ -532,43 +347,35 @@ impl ViewerApp {
                         cx.notify();
                     }
                 });
-                self.request_overview(cx);
             }
-            WorkbenchCommand::ResetViewport => {
-                self.reconcile_active_detail_viewport(cx);
-                self.request_detail(cx);
-            }
-            WorkbenchCommand::ZoomViewport { .. }
+            WorkbenchCommand::ResetViewport
+            | WorkbenchCommand::ZoomViewport { .. }
             | WorkbenchCommand::PanViewport(_)
             | WorkbenchCommand::ResizeBrushStart(_)
             | WorkbenchCommand::ResizeBrushEnd(_) => {
                 self.reconcile_active_detail_viewport(cx);
             }
-            WorkbenchCommand::CreateView
-            | WorkbenchCommand::DuplicateActiveView
-            | WorkbenchCommand::ActivateView(_)
-            | WorkbenchCommand::CloseView(_)
-            | WorkbenchCommand::RenameView { .. }
-            | WorkbenchCommand::SetProjectPlacement { .. }
-            | WorkbenchCommand::ToggleProjectExpanded(_)
-            | WorkbenchCommand::SetTimelineHome(_)
-            | WorkbenchCommand::ClearTimeline => {}
+            _ => {}
+        }
+        if self.inspector_visible(cx)
+            && (effect.selected_panel_changed
+                || matches!(
+                    command,
+                    WorkbenchCommand::SelectPanel(_) | WorkbenchCommand::SelectAxis(_)
+                ))
+        {
+            self.request_inspector(cx);
         }
     }
 
     pub(super) fn on_refresh(&mut self, _: &Refresh, _: &mut Window, cx: &mut Context<Self>) {
         self.session.update(cx, |session, session_cx| {
             session.transient_error = None;
-            session.views.clear_active_timeline_extents();
+            session.clear_active_reads();
             session.publish_snapshot();
             session_cx.notify();
         });
         self.refresh_all_sources(cx);
-        self.request_overview(cx);
-        self.request_detail(cx);
-        if self.inspector_visible(cx) {
-            self.request_inspector(cx);
-        }
         cx.notify();
     }
     pub(super) fn on_toggle_project_sidebar(
@@ -601,6 +408,7 @@ impl ViewerApp {
             workspace.metric_sidebar_compact = !workspace.metric_sidebar_compact;
             cx.notify();
         });
+        self.sync_child_snapshots(cx);
         self.focus.focus(window);
         cx.notify();
     }

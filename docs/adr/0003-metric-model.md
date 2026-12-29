@@ -1,7 +1,8 @@
 # ADR 0003: V1 Metric Model
 
 ## Status
-Accepted.
+Partially superseded by [ADR 0019](0019-append-only-metric-observations.md).
+The original duplicate-Step and ordering rules below do not apply to native v5.
 
 ## Context
 Training metrics need to support many metric keys, long per-metric series, and

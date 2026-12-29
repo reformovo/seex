@@ -2,14 +2,13 @@
 
 ## Status
 Partially superseded by [ADR 0015](0015-unified-rust-sdk-performance-preserving-migration.md).
+Standalone Parquet directories are no longer a Reader input. See the
+[current storage boundary](../native-storage-boundary.md).
 
-PulseOn separates shared product types, native persistence, application
-orchestration, and the Python extension into `pulseon-model`,
-`pulseon-storage`, `pulseon-core`, and `pulseon-python`. The split lets the
-Python SDK and desktop viewer reuse one authoritative query contract without
-making PyO3, DuckDB, or rendering types leak across layers; only the narrow
-metric-read interface has multiple implementations because native project
-stores and standalone Parquet datasets are both current product inputs.
+PulseOn originally separated product types, persistence, orchestration and
+the Python extension into four crates. The split kept PyO3, DuckDB and
+rendering types out of shared interfaces. At the time a common read trait
+also supported both native stores and standalone Parquet datasets.
 
 ADR 0015 replaces the requirement that model, storage, and core remain separate
 Cargo packages. Their dependency direction, responsibilities, storage

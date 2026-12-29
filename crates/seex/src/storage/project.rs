@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,14 +9,13 @@ use crate::model::types::{Project, ProjectId};
 use chrono::{DateTime, Utc};
 
 use crate::storage::bootstrap::{
-    CatalogBackend, NativeStorageConfig, flush_pending_in_locked_connection,
+    NativeStorageConfig, flush_pending_in_locked_connection,
     open_existing_native_connection_with_config, open_existing_writer_connection_with_config,
-    record_write_timing,
 };
 use crate::storage::rows::{StoredRun, status_as_str};
 use crate::storage::time::{timestamp_as_rfc3339, timestamp_from_millis};
 use crate::storage::write::NativeWriteStore;
-use crate::storage::{CatalogWriteGuard, StorageError, percent_encode_metric_key};
+use crate::storage::{CatalogWriteGuard, StorageError};
 
 const CATALOG_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -78,16 +76,9 @@ impl ProjectConnection {
         &self,
         write: impl FnOnce(&duckdb::Connection) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
-        let started = Instant::now();
         let _guard = self.write_guard()?;
-        record_write_timing("summary_lock_wait", started.elapsed());
-        let held_since = Instant::now();
         let fresh = self.fresh_writer()?;
-        let summary_started = Instant::now();
-        let result = write(fresh.as_ref().unwrap_or(&self.connection));
-        record_write_timing("summary_rebuild", summary_started.elapsed());
-        record_write_timing("summary_lock_hold", held_since.elapsed());
-        result
+        write(fresh.as_ref().unwrap_or(&self.connection))
     }
 
     fn fresh_writer(&self) -> Result<Option<duckdb::Connection>, StorageError> {
@@ -113,12 +104,6 @@ impl ProjectConnection {
         Ok(Self::new(open_existing_native_connection_with_config(
             config.clone(),
         )?))
-    }
-
-    pub(crate) fn uses_sqlite_catalog(&self) -> bool {
-        self.write_config
-            .as_ref()
-            .is_some_and(|config| config.catalog_backend() == CatalogBackend::Sqlite)
     }
 
     #[doc(hidden)]
@@ -262,36 +247,6 @@ impl ProjectConnection {
         .collect()
     }
 
-    pub fn list_runs(
-        &self,
-        project_id: &ProjectId,
-        status: Option<RunStatus>,
-        limit: Option<usize>,
-        offset: usize,
-    ) -> Result<Vec<Run>, StorageError> {
-        let mut sql = String::from(
-            "SELECT run_id
-             FROM seex_runs
-             WHERE project_id = ? AND status = COALESCE(?, status)
-             ORDER BY created_at, run_id",
-        );
-        if let Some(limit) = limit {
-            sql.push_str(&format!(" LIMIT {limit}"));
-        } else if offset > 0 {
-            sql.push_str(" LIMIT ALL");
-        }
-        if offset > 0 {
-            sql.push_str(&format!(" OFFSET {offset}"));
-        }
-        let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement
-            .query_map((project_id.as_str(), status.map(status_as_str)), |row| {
-                Ok(RunId::from_string(row.get::<_, String>(0)?))
-            })?;
-        let run_ids = rows.collect::<Result<Vec<_>, _>>()?;
-        run_ids.iter().map(|run_id| self.get_run(run_id)).collect()
-    }
-
     pub fn list_runs_page(
         &self,
         project_id: &ProjectId,
@@ -408,36 +363,6 @@ impl ProjectConnection {
         rows.map(|row| Ok(MetricKey::from_string(row?))).collect()
     }
 
-    pub fn list_orphan_runs(
-        &self,
-        project_id: Option<&ProjectId>,
-    ) -> Result<Vec<Run>, StorageError> {
-        let run_ids = match project_id {
-            Some(project_id) => {
-                let mut statement = self.connection.prepare(
-                    "SELECT run_id FROM seex_runs
-                     WHERE project_id = ? AND status = 'running'
-                     ORDER BY created_at, run_id",
-                )?;
-                statement
-                    .query_map([project_id.as_str()], |row| {
-                        Ok(RunId::from_string(row.get::<_, String>(0)?))
-                    })?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-            None => {
-                let mut statement = self.connection.prepare(
-                    "SELECT run_id FROM seex_runs
-                     WHERE status = 'running' ORDER BY created_at, run_id",
-                )?;
-                statement
-                    .query_map([], |row| Ok(RunId::from_string(row.get::<_, String>(0)?)))?
-                    .collect::<Result<Vec<_>, _>>()?
-            }
-        };
-        run_ids.iter().map(|run_id| self.get_run(run_id)).collect()
-    }
-
     pub fn rebuild_metric_aggregates_for_run(&self, run_id: &RunId) -> Result<(), StorageError> {
         self.with_write(|connection| {
             NativeWriteStore::new(connection).rebuild_metric_aggregates_for_run(run_id)
@@ -450,16 +375,9 @@ impl ProjectConnection {
         status: RunStatus,
         finished_at: DateTime<Utc>,
     ) -> Result<bool, StorageError> {
-        let _guard = self.write_guard()?;
-        let fresh = if self.uses_sqlite_catalog() {
-            self.fresh_writer()?
-        } else {
-            None
-        };
-        let connection = fresh.as_ref().unwrap_or(&self.connection);
-        connection.execute_batch("BEGIN TRANSACTION")?;
-        let result = (|| {
-            let updated = connection.execute(
+        self.with_write(|connection| {
+            let transaction = connection.unchecked_transaction()?;
+            let updated = transaction.execute(
                 "UPDATE seex_runs
                  SET status = ?, finished_at = ?
                  WHERE run_id = ? AND status = 'running'",
@@ -470,28 +388,17 @@ impl ProjectConnection {
                 ),
             )?;
             if updated > 0 {
-                connection.execute(
+                transaction.execute(
                     "UPDATE seex_storage_metadata SET value = 1 WHERE key = 'flush_pending'",
                     [],
                 )?;
             }
+            transaction.commit()?;
             Ok(updated > 0)
-        })();
-        match result {
-            Ok(updated) => {
-                if let Err(error) = connection.execute_batch("COMMIT") {
-                    let _ = connection.execute_batch("ROLLBACK");
-                    return Err(error.into());
-                }
-                Ok(updated)
-            }
-            Err(error) => {
-                let _ = connection.execute_batch("ROLLBACK");
-                Err(error)
-            }
-        }
+        })
     }
 
+    #[cfg(test)]
     pub fn flush_metric_points(&self) -> Result<(), StorageError> {
         self.flush_metric_points_with_deadline(None).0
     }
@@ -515,7 +422,6 @@ impl ProjectConnection {
         deadline: Option<Instant>,
         only_pending: bool,
     ) -> (Result<(), StorageError>, bool) {
-        let started = Instant::now();
         let guard_timeout = deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
             .unwrap_or(CATALOG_WRITE_TIMEOUT);
@@ -526,14 +432,9 @@ impl ProjectConnection {
                 return (Err(error), timed_out);
             }
         };
-        record_write_timing("flush_lock_wait", started.elapsed());
-        let held_since = Instant::now();
         let completed = Arc::new(AtomicBool::new(false));
         let timed_out = Arc::new(AtomicBool::new(false));
-        let connection_started = Instant::now();
-        let fresh_result = self.fresh_writer();
-        record_write_timing("flush_connection_open", connection_started.elapsed());
-        let fresh = match fresh_result {
+        let fresh = match self.fresh_writer() {
             Ok(fresh) => fresh,
             Err(error) => return (Err(error), false),
         };
@@ -551,132 +452,24 @@ impl ProjectConnection {
                 }
             });
         }
-        let flush_started = Instant::now();
         let result = if only_pending {
-            if self.uses_sqlite_catalog() {
-                flush_pending_in_locked_connection(connection).map(|_| ())
-            } else {
-                (|| {
-                    let pending: i64 = self.connection.query_row(
-                        "SELECT value FROM seex_storage_metadata WHERE key = 'flush_pending'",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    if pending != 0 {
-                        connection.execute_batch(
-                            "CALL ducklake_flush_inlined_data('dl', table_name => 'metric_points');",
-                        )?;
-                        self.connection.execute(
-                            "UPDATE seex_storage_metadata SET value = 0 WHERE key = 'flush_pending'",
-                            [],
-                        )?;
-                    }
-                    Ok(())
-                })()
-            }
+            flush_pending_in_locked_connection(connection).map(|_| ())
         } else {
-            let sql_started = Instant::now();
-            let result = connection
+            connection
                 .execute_batch(
                     "CALL ducklake_flush_inlined_data('dl', table_name => 'metric_points');",
                 )
-                .map_err(StorageError::from);
-            record_write_timing("flush_direct_sql", sql_started.elapsed());
-            result
+                .map_err(StorageError::from)
         };
-        record_write_timing("inline_flush", flush_started.elapsed());
         completed.store(true, Ordering::Relaxed);
-        let release_started = Instant::now();
         drop(guard);
-        record_write_timing("flush_lock_release", release_started.elapsed());
-        record_write_timing("flush_lock_hold", held_since.elapsed());
         let timed_out = timed_out.load(Ordering::Relaxed)
             || deadline.is_some_and(|deadline| Instant::now() >= deadline);
         (result, timed_out)
     }
 
     pub fn append_metric_batch(&self, rows: &[MetricWrite]) -> Result<(), StorageError> {
-        let started = Instant::now();
-        let _guard = self.write_guard()?;
-        record_write_timing("append_lock_wait", started.elapsed());
-        let held_since = Instant::now();
-        let fresh = self.fresh_writer()?;
-        let connection = fresh.as_ref().unwrap_or(&self.connection);
-        let series = rows
-            .iter()
-            .map(|row| (row.run_id.as_str(), row.metric_key.as_str()))
-            .collect::<HashSet<_>>();
-        connection.execute_batch("BEGIN TRANSACTION")?;
-        let directory_result: Result<(), StorageError> = (|| {
-            for (run_id, metric_key) in &series {
-                connection.execute(
-                    "INSERT INTO seex_metric_keys(metric_key)
-                     SELECT ? WHERE NOT EXISTS (
-                         SELECT 1 FROM seex_metric_keys WHERE metric_key = ?
-                     )",
-                    [metric_key, metric_key],
-                )?;
-                connection.execute(
-                    "INSERT INTO seex_series_directory(run_id, metric_key, status)
-                     SELECT ?, ?, 'pending' WHERE NOT EXISTS (
-                         SELECT 1 FROM seex_series_directory WHERE run_id = ? AND metric_key = ?
-                     )",
-                    [run_id, metric_key, run_id, metric_key],
-                )?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = directory_result {
-            let _ = connection.execute_batch("ROLLBACK");
-            return Err(error);
-        }
-        connection.execute_batch("COMMIT")?;
-        let append_started = Instant::now();
-        let mut appender = connection.appender_with_columns_to_catalog_and_db(
-            "metric_points",
-            "dl",
-            "main",
-            &[
-                "run_id",
-                "metric_key",
-                "metric_key_encoded",
-                "step",
-                "timestamp",
-                "value_f64",
-                "ingested_at",
-            ],
-        )?;
-        for row in rows {
-            let timestamp = timestamp_from_millis("timestamp", row.timestamp_millis)?;
-            let ingested_at = timestamp_from_millis("ingested_at", row.ingested_at_millis)?;
-            let encoded_key = percent_encode_metric_key(&row.metric_key);
-            appender.append_row(duckdb::params![
-                row.run_id.as_str(),
-                row.metric_key.as_str(),
-                encoded_key.as_str(),
-                row.step,
-                timestamp_as_rfc3339(timestamp),
-                row.value_f64,
-                timestamp_as_rfc3339(ingested_at),
-            ])?;
-        }
-        appender.flush()?;
-        drop(appender);
-        connection.execute_batch("BEGIN TRANSACTION")?;
-        for (run_id, metric_key) in series {
-            if let Err(error) = connection.execute(
-                "UPDATE seex_series_directory SET status = 'published'
-                 WHERE run_id = ? AND metric_key = ? AND status = 'pending'",
-                [run_id, metric_key],
-            ) {
-                let _ = connection.execute_batch("ROLLBACK");
-                return Err(error.into());
-            }
-        }
-        connection.execute_batch("COMMIT")?;
-        record_write_timing("batch_append", append_started.elapsed());
-        record_write_timing("append_lock_hold", held_since.elapsed());
-        Ok(())
+        self.with_write(|connection| NativeWriteStore::new(connection).append_metric_batch(rows))
     }
 }
 
@@ -719,13 +512,12 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::storage::bootstrap::{CatalogBackend, open_native_connection_with_config};
+    use crate::storage::bootstrap::open_native_connection_with_config;
 
     #[test]
     fn metric_key_prefix_pages_are_exact_and_stable() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None);
+        let config = NativeStorageConfig::new(root.path(), None, None);
         let store = ProjectConnection::new(open_native_connection_with_config(config)?);
         for key in ["loss", "loss/train", "loss/val", "other", "零/损失"] {
             store.execute("INSERT INTO seex_metric_keys VALUES (?)", [key])?;
@@ -751,8 +543,7 @@ mod tests {
     #[test]
     fn run_page_cursor_handles_equal_creation_times() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None);
+        let config = NativeStorageConfig::new(root.path(), None, None);
         let connection = ProjectConnection::new(open_native_connection_with_config(config)?);
         for index in 0..105 {
             connection.execute(
@@ -775,8 +566,7 @@ mod tests {
     fn series_directory_publishes_only_actual_sequences_and_repairs_pending()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None);
+        let config = NativeStorageConfig::new(root.path(), None, None);
         let connection = open_native_connection_with_config(config.clone())?;
         let store = ProjectConnection::with_catalog_write_lock(connection, config.clone());
         store.execute(

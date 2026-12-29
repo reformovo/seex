@@ -144,7 +144,6 @@ impl From<crate::engine::EngineError> for Error {
             EngineError::RunAlreadyExists { run_id } => Self::RunAlreadyExists { run_id },
             EngineError::RunAlreadyActive { run_id } => Self::RunAlreadyActive { run_id },
             EngineError::RunNotFound { run_id } => Self::RunNotFound { run_id },
-            EngineError::DuplicateRunIdentity { run_id } => Self::DuplicateRunIdentity { run_id },
             EngineError::InvalidRunTransition { run_id, .. } => Self::InvalidRunState { run_id },
             EngineError::MetricQueueFull => Self::MetricQueueFull,
             EngineError::CatalogWriteLockTimeout => Self::CatalogWriteLockTimeout,

@@ -1,82 +1,28 @@
+use std::collections::HashSet;
 use std::ops::Range;
-#[cfg(feature = "test-support")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::rc::Rc;
 
-use crate::workbench::panel_reads::{MetricPanelId, PanelReadMode};
+use crate::data::query::CurveSnapshot;
+use crate::data::worker::ReadKind;
+use crate::domain::RunRef;
+use crate::workbench::MetricPanel;
+use crate::workbench::panel_reads::{MetricPanelId, PanelReadRequest};
+use gpui::{
+    App, Context, Corner, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ScrollWheelEvent, SharedString, WeakEntity, Window, anchored, deferred, div, point, prelude::*,
+    px,
+};
+use seex::{AlignmentViewport, MetricKey};
+
+use super::super::chart;
+use super::super::command::WorkbenchCommand;
+use super::super::components::{self, IconName, ResizeEdge, TextInput, resize_handle};
+use super::{baseline_delta, hover_value_label, track_chart_frame, track_tooltip_width};
 
 pub(crate) const METRIC_TRACK_VERTICAL_PADDING: f32 = 4.;
-pub(crate) const METRIC_TRACK_SEPARATOR_WIDTH: f32 = 1.;
 pub(crate) const BRUSH_ROW_HEIGHT: f32 = 40.;
 pub(crate) const BRUSH_CONTENT_TOP_PADDING: f32 = 6.;
-const MAX_PROGRESSIVE_OVERVIEWS: usize = 4;
-
-#[cfg(feature = "test-support")]
-static SCHEDULE_CALLS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "test-support")]
-static SCHEDULE_PANEL_SCANS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "test-support")]
-static SCHEDULE_REQUESTS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "test-support")]
-static ROW_SCANS: AtomicU64 = AtomicU64::new(0);
-#[cfg(feature = "test-support")]
-static SCHEDULE_NS: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(feature = "test-support")]
-struct ScheduleTimer(std::time::Instant);
-#[cfg(feature = "test-support")]
-impl Drop for ScheduleTimer {
-    fn drop(&mut self) {
-        SCHEDULE_NS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-}
-
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) fn reset_schedule_diagnostics() {
-    SCHEDULE_CALLS.store(0, Ordering::Relaxed);
-    SCHEDULE_PANEL_SCANS.store(0, Ordering::Relaxed);
-    SCHEDULE_REQUESTS.store(0, Ordering::Relaxed);
-    ROW_SCANS.store(0, Ordering::Relaxed);
-    SCHEDULE_NS.store(0, Ordering::Relaxed);
-}
-
-#[cfg(all(test, feature = "test-support"))]
-pub(crate) fn schedule_diagnostics() -> (u64, u64, u64, u64, u64) {
-    (
-        SCHEDULE_CALLS.load(Ordering::Relaxed),
-        SCHEDULE_PANEL_SCANS.load(Ordering::Relaxed),
-        SCHEDULE_REQUESTS.load(Ordering::Relaxed),
-        ROW_SCANS.load(Ordering::Relaxed),
-        SCHEDULE_NS.load(Ordering::Relaxed),
-    )
-}
-
-pub(crate) fn detail_query_width(logical_width: u32, interactive: bool) -> u32 {
-    if interactive {
-        logical_width
-    } else {
-        logical_width.div_ceil(2).clamp(256, 1_024)
-    }
-}
-
-fn prioritized_runs(
-    baseline: Option<&RunRef>,
-    emphasized: Option<&RunRef>,
-    pinned: &[RunRef],
-    visible: &[RunRef],
-) -> Vec<RunRef> {
-    let mut ordered = Vec::with_capacity(visible.len());
-    for run in baseline
-        .into_iter()
-        .chain(emphasized)
-        .chain(pinned)
-        .chain(visible)
-    {
-        if visible.contains(run) && !ordered.contains(run) {
-            ordered.push(run.clone());
-        }
-    }
-    ordered
-}
+const MAX_PENDING_OVERVIEWS: usize = 4;
 
 #[derive(Clone, Debug)]
 pub(crate) enum DragGesture {
@@ -109,39 +55,101 @@ pub(crate) struct MetricResize {
 pub(crate) struct TrackViewport {
     pub visible: Range<usize>,
     pub overview: Range<usize>,
-    pub logical_width_bits: u32,
-    pub physical_width: u32,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum ScheduledPanelRead {
-    Overview {
-        panel_id: MetricPanelId,
-        runs: Vec<RunRef>,
-        mode: PanelReadMode,
-    },
-    Detail {
-        panel_id: MetricPanelId,
-        viewport: AlignmentViewport,
-        logical_width: u32,
-    },
+impl TrackViewport {
+    pub(crate) fn panel_reads(
+        &self,
+        view: &crate::workbench::AnalysisView,
+        runs: &[RunRef],
+        hovered: Option<&MetricPanelId>,
+        defer_detail: bool,
+    ) -> Vec<(MetricPanelId, PanelReadRequest)> {
+        if self.visible.is_empty() || runs.is_empty() {
+            return Vec::new();
+        }
+        let selected = view.selected_panel_id.as_ref();
+        let mut panels = view
+            .panels
+            .iter()
+            .enumerate()
+            .filter(|(index, panel)| {
+                self.overview.contains(index) || selected == Some(&panel.panel_id)
+            })
+            .collect::<Vec<_>>();
+        panels.sort_by_key(|(index, panel)| {
+            (
+                hovered != Some(&panel.panel_id),
+                selected != Some(&panel.panel_id),
+                !self.visible.contains(index),
+            )
+        });
+        let mut pending = panels
+            .iter()
+            .filter(|(_, panel)| panel.is_pending(ReadKind::Overview))
+            .count();
+        let axis = view.navigation.axis();
+        let mut requests = Vec::new();
+        for (_, panel) in &panels {
+            if pending >= MAX_PENDING_OVERVIEWS {
+                break;
+            }
+            if panel.is_pending(ReadKind::Overview) {
+                continue;
+            }
+            // One panel request, split by source by the coordinator. Already loaded
+            // Runs survive changes to selection, visibility and ordering.
+            let missing = runs
+                .iter()
+                .filter(|run| !panel.overview_coverage.contains(*run))
+                .cloned()
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                requests.push((
+                    panel.panel_id.clone(),
+                    PanelReadRequest::Overview {
+                        metric_key: panel.metric_key.clone(),
+                        runs: missing,
+                        axis,
+                    },
+                ));
+                pending += 1;
+            }
+        }
+        if pending > 0 || defer_detail {
+            return requests;
+        }
+        if let Some(viewport) = view.navigation.selected_viewport() {
+            for (index, panel) in panels {
+                if !self.visible.contains(&index) {
+                    continue;
+                }
+                let Some(overview) = &panel.overview else {
+                    continue;
+                };
+                // Coverage also records failed attempts. Only refine actual results.
+                let loaded = runs
+                    .iter()
+                    .filter(|run| overview.curve(run).is_some())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if !loaded.is_empty() && panel_detail_needs_query(panel, viewport, &loaded) {
+                    requests.push((
+                        panel.panel_id.clone(),
+                        PanelReadRequest::Detail {
+                            metric_key: panel.metric_key.clone(),
+                            runs: loaded,
+                            axis,
+                            viewport,
+                        },
+                    ));
+                }
+            }
+        }
+        requests
+    }
 }
 
-#[derive(Clone)]
-pub(crate) struct MetricTrackRowSnapshot {
-    panel: MetricPanel,
-    chart: Option<gpui::Entity<chart::DetailChart>>,
-    tooltip: Option<MetricTrackTooltip>,
-    selected: bool,
-    resizing: bool,
-    metric_sidebar_compact: bool,
-    visible_run_count: usize,
-    resolved_run_count: usize,
-    drawable_run_count: usize,
-    frame_quality: Option<CurveFrameQuality>,
-}
-
-#[derive(Clone)]
 struct MetricTrackTooltip {
     x: gpui::Pixels,
     y: gpui::Pixels,
@@ -152,94 +160,61 @@ struct MetricTrackTooltip {
 
 fn snapshot_has_density(
     snapshot: &CurveSnapshot,
-    selected: seex_plot::AxisRange,
+    viewport: AlignmentViewport,
     visible_runs: &[RunRef],
-    target: u32,
 ) -> bool {
-    if visible_runs
-        .iter()
-        .any(|run| !snapshot.series.iter().any(|curve| &curve.run_ref == run))
-    {
-        return false;
-    }
-    snapshot
-        .series
-        .iter()
-        .filter(|curve| visible_runs.contains(&curve.run_ref))
-        .filter_map(|curve| curve.chart_series.as_ref().map(|series| (curve, series)))
-        .all(|(curve, series)| {
-            !curve.downsampled()
-                || series
+    visible_runs.iter().all(|run| {
+        let Some(curve) = snapshot.curve(run) else {
+            return false;
+        };
+        !curve.downsampled()
+            || curve.chart_series.as_ref().is_none_or(|series| {
+                series
                     .points()
                     .iter()
-                    .filter(|point| point.x >= selected.start() && point.x <= selected.end())
-                    .take(target as usize)
+                    .filter(|point| {
+                        point.x >= viewport.start() as f64 && point.x <= viewport.end() as f64
+                    })
                     .count()
-                    >= target as usize
-        })
+                    >= seex::MAX_CHART_POINTS
+            })
+    })
 }
 
 pub(crate) fn panel_detail_needs_query(
     panel: &MetricPanel,
     viewport: AlignmentViewport,
-    query_width: u32,
-    selected: seex_plot::AxisRange,
     visible_runs: &[RunRef],
 ) -> bool {
-    if panel.is_pending(ReadKind::Detail) {
-        return false;
-    }
-    let target = detail_budget(query_width);
-    if panel.detail_covers(viewport)
-        && panel
-            .detail
+    if panel.is_pending(ReadKind::Detail)
+        || panel
+            .detail_request
             .as_ref()
-            .is_some_and(|detail| snapshot_has_density(detail, selected, visible_runs, target))
+            .is_some_and(|(requested, runs)| {
+                *requested == viewport && visible_runs.iter().all(|run| runs.contains(run))
+            })
     {
         return false;
     }
-    if panel.requested_detail_viewport == Some(viewport) && panel.logical_width == query_width {
-        return false;
-    }
-    if panel.detail.is_none() && !panel.needs_detail(viewport, query_width) {
-        return false;
-    }
-    !panel
-        .overview
-        .as_ref()
-        .is_some_and(|overview| snapshot_has_density(overview, selected, visible_runs, target))
+    let covers = |snapshot: &std::sync::Arc<CurveSnapshot>| {
+        snapshot_has_density(snapshot, viewport, visible_runs)
+    };
+    !(panel.detail_covers(viewport) && panel.detail.as_ref().is_some_and(covers)
+        || panel.overview.as_ref().is_some_and(covers))
 }
-
-use std::collections::HashSet;
-use std::rc::Rc;
-
-use crate::data::query::{CurveSnapshot, detail_budget, overview_budget};
-use crate::data::worker::ReadKind;
-use crate::domain::RunRef;
-use crate::workbench::MetricPanel;
-use gpui::{
-    App, Context, Corner, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ScrollWheelEvent, SharedString, WeakEntity, Window, anchored, deferred, div, point, prelude::*,
-    px,
-};
-use seex::AlignmentViewport;
-use seex::MetricKey;
-use seex_plot::CanvasSize;
-
-use super::super::chart;
-use super::super::command::WorkbenchCommand;
-use super::super::components::{self, IconName, ResizeEdge, TextInput, resize_handle};
-use super::{
-    CurveFrameQuality, baseline_delta, hover_value_label, track_chart_frame, track_tooltip_width,
-};
 
 impl super::AnalysisWorkspace {
     #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn metric_row_counts(&self, panel_id: &MetricPanelId) -> Option<(usize, usize)> {
-        self.track_rows
-            .iter()
-            .find(|row| &row.panel.panel_id == panel_id)
-            .map(|row| (row.visible_run_count, row.drawable_run_count))
+        let panel = self.snapshot.as_ref()?.views.active_panel(panel_id)?;
+        let frame = self.track_frame(panel);
+        Some((
+            self.visible_runs.len(),
+            drawable_run_count(
+                frame.as_ref().map(|frame| frame.snapshot.as_ref()),
+                &self.visible_runs,
+            ),
+        ))
     }
 
     pub(crate) fn reset_metric_track_schedule(&mut self, cx: &mut Context<Self>) {
@@ -248,7 +223,7 @@ impl super::AnalysisWorkspace {
             .as_ref()
             .map_or(0, |snapshot| snapshot.views.active().panels.len());
         self.metric_scroll.reset(panel_count);
-        *self.track_viewport.borrow_mut() = TrackViewport::default();
+        self.track_viewport = TrackViewport::default();
         cx.notify();
     }
 
@@ -264,7 +239,7 @@ impl super::AnalysisWorkspace {
             .map_or(0, |snapshot| snapshot.views.active().panels.len());
         let start = start.min(panel_count);
         let visible = start..start.saturating_add(visible_len).min(panel_count);
-        let current = self.track_viewport.borrow();
+        let current = &self.track_viewport;
         let scrolls_down = current.visible.is_empty()
             || visible.start > current.visible.start
             || (visible.start == current.visible.start
@@ -276,14 +251,8 @@ impl super::AnalysisWorkspace {
         } else {
             visible.start.saturating_sub(2)..visible.end
         };
-        drop(current);
-        let next = TrackViewport {
-            visible,
-            overview,
-            logical_width_bits: self.overview_logical_width.max(1.).to_bits(),
-            physical_width: self.overview_width.max(1),
-        };
-        if *self.track_viewport.borrow() == next {
+        let next = TrackViewport { visible, overview };
+        if self.track_viewport == next {
             return;
         }
         let (visible_panel_ids, mut overview_panel_ids) = self
@@ -310,15 +279,11 @@ impl super::AnalysisWorkspace {
         {
             overview_panel_ids.push(selected);
         }
-        *self.track_viewport.borrow_mut() = next;
+        self.track_viewport = next;
         cx.emit(super::AnalysisWorkspaceEvent::VisibleCurvesChanged {
             details: visible_panel_ids,
             overviews: overview_panel_ids,
         });
-        let requests = self.reconcile_track_schedule(cx);
-        if !requests.is_empty() {
-            cx.emit(super::AnalysisWorkspaceEvent::ScheduleReads(requests));
-        }
         cx.notify();
     }
 
@@ -632,415 +597,32 @@ impl super::AnalysisWorkspace {
         self.interaction = interaction;
         if emphasized_changed {
             self.sync_track_charts(cx);
-        } else {
-            self.rebuild_track_rows(cx);
         }
         cx.notify();
         emphasized_changed
     }
 
-    fn should_schedule_panel_detail(
+    pub(crate) fn scheduled_panel_reads(
         &self,
-        panel: &MetricPanel,
-        viewport: AlignmentViewport,
-        logical_width: u32,
-        interactive: bool,
-        selected: seex_plot::AxisRange,
-        visible_runs: &[RunRef],
-    ) -> bool {
-        if self.detail_refresh_pending {
-            return false;
-        }
-        panel_detail_needs_query(
-            panel,
-            viewport,
-            detail_query_width(logical_width, interactive),
-            selected,
-            visible_runs,
+        session: &super::SessionSnapshot,
+    ) -> Vec<(MetricPanelId, PanelReadRequest)> {
+        self.track_viewport.panel_reads(
+            session.views.active(),
+            &session.requestable_runs(),
+            self.interaction
+                .track_pointer_hover
+                .as_ref()
+                .map(|(panel_id, _)| panel_id),
+            self.detail_refresh_pending,
         )
     }
 
-    pub(crate) fn reconcile_track_schedule(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Vec<ScheduledPanelRead> {
-        #[cfg(feature = "test-support")]
-        SCHEDULE_CALLS.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "test-support")]
-        let _timer = ScheduleTimer(std::time::Instant::now());
-        let state = self.track_viewport.borrow().clone();
-        if state.visible.is_empty() || state.logical_width_bits == 0 {
-            return Vec::new();
-        }
-        let Some(session) = self.snapshot.clone() else {
-            return Vec::new();
-        };
-        let panel_count = session.views.active().panels.len();
-        let scheduled = state.visible.start.min(panel_count)..state.visible.end.min(panel_count);
-        let panels = session.views.active().panels[scheduled].to_vec();
-        #[cfg(feature = "test-support")]
-        SCHEDULE_PANEL_SCANS.fetch_add(panels.len() as u64, Ordering::Relaxed);
-        let mut prefetched = session.views.active().panels
-            [state.overview.start.min(panel_count)..state.overview.end.min(panel_count)]
-            .iter()
-            .filter(|panel| {
-                !panels
-                    .iter()
-                    .any(|visible| visible.panel_id == panel.panel_id)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let visible_runs = self.visible_runs.clone();
-        let scheduled_ids = panels
-            .iter()
-            .map(|panel| panel.panel_id.clone())
-            .collect::<HashSet<_>>();
-        self.track_charts
-            .retain(|panel_id, _| scheduled_ids.contains(panel_id));
-        self.track_hovers
-            .retain(|panel_id, _| scheduled_ids.contains(panel_id));
-        let logical_width = f32::from_bits(state.logical_width_bits) as f64;
-        let query_width = logical_width.ceil().max(1.) as u32;
-        let baseline = session.views.active().baseline.clone();
-        let emphasized_run = self
-            .interaction
-            .emphasized_run
-            .clone()
-            .filter(|run| visible_runs.contains(run));
-        let ordered_runs = prioritized_runs(
-            baseline.as_ref(),
-            emphasized_run.as_ref(),
-            &session.views.active().pinned_runs,
-            &visible_runs,
-        );
-        if ordered_runs.is_empty() {
-            return Vec::new();
-        }
-        let selected_panel = session.views.active().selected_panel_id.clone();
-        let hovered_panel = self
-            .interaction
-            .track_pointer_hover
-            .as_ref()
-            .map(|(panel_id, _)| panel_id.clone());
-        let interactive_panel = hovered_panel.as_ref().or(selected_panel.as_ref());
-        let mut coverage_panels = panels.clone();
-        if let Some(selected) = selected_panel.as_ref()
-            && !coverage_panels
-                .iter()
-                .any(|panel| &panel.panel_id == selected)
-            && let Some(panel) = session.views.active_panel(selected)
-        {
-            coverage_panels.push(panel.clone());
-        }
-        prefetched.retain(|panel| {
-            !coverage_panels
-                .iter()
-                .any(|retained| retained.panel_id == panel.panel_id)
-        });
-        let visible_runs: Rc<[RunRef]> = visible_runs.into();
-        for panel in &panels {
-            let canvas_height = f64::from(panel.row_height)
-                - f64::from(METRIC_TRACK_VERTICAL_PADDING * 2. + METRIC_TRACK_SEPARATOR_WIDTH);
-            let canvas = CanvasSize::new(logical_width, canvas_height.max(1.)).ok();
-            if let Some(frame) = track_chart_frame(
-                panel,
-                self.active_navigation()
-                    .and_then(|navigation| navigation.brush())
-                    .map(|brush| brush.selected()),
-                &visible_runs,
-            ) && let Some(canvas) = canvas
-            {
-                let snapshot = frame.snapshot;
-                let revision = frame.revision;
-                let viewport = frame.viewport;
-                let cached_chart = self.track_charts.get(&panel.panel_id).cloned();
-                let chart = if let Some(chart) = cached_chart {
-                    chart.update(cx, |chart, cx| {
-                        if chart.update(
-                            snapshot.clone(),
-                            revision,
-                            viewport,
-                            baseline.clone(),
-                            emphasized_run.clone(),
-                            Rc::clone(&visible_runs),
-                        ) {
-                            cx.notify();
-                        }
-                    });
-                    chart
-                } else {
-                    let chart = cx.new(|_| {
-                        chart::DetailChart::new(
-                            snapshot,
-                            revision,
-                            viewport,
-                            baseline.clone(),
-                            emphasized_run.clone(),
-                            Rc::clone(&visible_runs),
-                        )
-                    });
-                    self.track_charts
-                        .insert(panel.panel_id.clone(), chart.clone());
-                    chart
-                };
-                chart.read(cx).warm_projection(canvas);
-            } else {
-                self.track_charts.remove(&panel.panel_id);
-                self.track_hovers.remove(&panel.panel_id);
-            }
-        }
-        self.rebuild_track_rows(cx);
-        let target_budget = overview_budget(query_width);
-        let resolved_count = |panel: &MetricPanel| {
-            ordered_runs
-                .iter()
-                .filter(|run| panel.overview_run_resolved(run, target_budget))
-                .count()
-        };
-        let next_run = |panel: &MetricPanel| {
-            ordered_runs
-                .iter()
-                .find(|run| !panel.overview_run_resolved(run, target_budget))
-                .cloned()
-        };
-        let pending_overviews = coverage_panels
-            .iter()
-            .chain(&prefetched)
-            .filter(|panel| panel.is_pending(ReadKind::Overview))
-            .count();
-        let available_slots = MAX_PROGRESSIVE_OVERVIEWS.saturating_sub(pending_overviews);
-        let schedule_overview = |panel: &MetricPanel| {
-            next_run(panel).map(|run| ScheduledPanelRead::Overview {
-                panel_id: panel.panel_id.clone(),
-                runs: vec![run],
-                mode: if panel.overview.is_some() {
-                    PanelReadMode::Merge
-                } else {
-                    PanelReadMode::Replace
-                },
-            })
-        };
-        if coverage_panels
-            .iter()
-            .any(|panel| resolved_count(panel) == 0)
-        {
-            let mut candidates = coverage_panels
-                .iter()
-                .filter(|panel| resolved_count(panel) == 0 && !panel.is_pending(ReadKind::Overview))
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|panel| interactive_panel != Some(&panel.panel_id));
-            let requests = candidates
-                .into_iter()
-                .take(available_slots)
-                .filter_map(schedule_overview)
-                .collect::<Vec<_>>();
-            #[cfg(feature = "test-support")]
-            SCHEDULE_REQUESTS.fetch_add(requests.len() as u64, Ordering::Relaxed);
-            return requests;
-        }
-        if prefetched.iter().any(|panel| resolved_count(panel) == 0) {
-            let requests = prefetched
-                .iter()
-                .filter(|panel| resolved_count(panel) == 0 && !panel.is_pending(ReadKind::Overview))
-                .take(available_slots)
-                .filter_map(schedule_overview)
-                .collect::<Vec<_>>();
-            #[cfg(feature = "test-support")]
-            SCHEDULE_REQUESTS.fetch_add(requests.len() as u64, Ordering::Relaxed);
-            return requests;
-        }
-        let coverage_incomplete = coverage_panels
-            .iter()
-            .any(|panel| resolved_count(panel) < ordered_runs.len());
-        if coverage_incomplete {
-            let minimum = coverage_panels
-                .iter()
-                .map(&resolved_count)
-                .min()
-                .unwrap_or(0);
-            let mut scheduled_ids = HashSet::new();
-            let mut requests = Vec::new();
-            if let Some(interactive) = interactive_panel
-                .and_then(|panel_id| {
-                    coverage_panels
-                        .iter()
-                        .find(|panel| &panel.panel_id == panel_id)
-                })
-                .filter(|panel| {
-                    available_slots > 0
-                        && !panel.is_pending(ReadKind::Overview)
-                        && resolved_count(panel) < ordered_runs.len()
-                        && resolved_count(panel) <= minimum.saturating_add(1)
-                })
-                && let Some(request) = schedule_overview(interactive)
-            {
-                scheduled_ids.insert(interactive.panel_id.clone());
-                requests.push(request);
-            }
-            let mut candidates = coverage_panels
-                .iter()
-                .filter(|panel| {
-                    !panel.is_pending(ReadKind::Overview)
-                        && !scheduled_ids.contains(&panel.panel_id)
-                        && resolved_count(panel) < ordered_runs.len()
-                })
-                .collect::<Vec<_>>();
-            candidates.sort_by_key(|panel| resolved_count(panel));
-            requests.extend(
-                candidates
-                    .into_iter()
-                    .take(available_slots.saturating_sub(requests.len()))
-                    .filter_map(schedule_overview),
-            );
-            #[cfg(feature = "test-support")]
-            SCHEDULE_REQUESTS.fetch_add(requests.len() as u64, Ordering::Relaxed);
-            return requests;
-        }
-        let Some(detail_viewport) = self
-            .active_navigation()
-            .and_then(crate::domain::ViewNavigation::selected_viewport)
-        else {
-            return Vec::new();
-        };
+    fn track_frame(&self, panel: &MetricPanel) -> Option<super::TrackChartFrame> {
         let selected = self
-            .active_navigation()
-            .and_then(|navigation| navigation.brush())
-            .map(|brush| brush.selected())
-            .expect("detail scheduling requires an active brush");
-        let is_interactive = |panel: &MetricPanel| {
-            selected_panel.as_ref() == Some(&panel.panel_id)
-                || hovered_panel.as_ref() == Some(&panel.panel_id)
-        };
-        let interactive = panels
-            .iter()
-            .filter(|panel| is_interactive(panel))
-            .collect::<Vec<_>>();
-        if interactive.iter().any(|panel| {
-            panel.is_pending(ReadKind::Detail)
-                || self.should_schedule_panel_detail(
-                    panel,
-                    detail_viewport,
-                    query_width,
-                    true,
-                    selected,
-                    &visible_runs,
-                )
-        }) {
-            return interactive
-                .into_iter()
-                .filter(|panel| {
-                    self.should_schedule_panel_detail(
-                        panel,
-                        detail_viewport,
-                        query_width,
-                        true,
-                        selected,
-                        &visible_runs,
-                    )
-                })
-                .map(|panel| ScheduledPanelRead::Detail {
-                    panel_id: panel.panel_id.clone(),
-                    viewport: detail_viewport,
-                    logical_width: detail_query_width(query_width, true),
-                })
-                .collect();
-        }
-        let passive = panels
-            .iter()
-            .filter(|panel| !is_interactive(panel))
-            .collect::<Vec<_>>();
-        if passive.iter().any(|panel| {
-            panel.is_pending(ReadKind::Detail)
-                || self.should_schedule_panel_detail(
-                    panel,
-                    detail_viewport,
-                    query_width,
-                    false,
-                    selected,
-                    &visible_runs,
-                )
-        }) {
-            return passive
-                .into_iter()
-                .filter(|panel| {
-                    self.should_schedule_panel_detail(
-                        panel,
-                        detail_viewport,
-                        query_width,
-                        false,
-                        selected,
-                        &visible_runs,
-                    )
-                })
-                .map(|panel| ScheduledPanelRead::Detail {
-                    panel_id: panel.panel_id.clone(),
-                    viewport: detail_viewport,
-                    logical_width: detail_query_width(query_width, false),
-                })
-                .collect();
-        }
-        Vec::new()
-    }
-
-    fn rebuild_track_rows(&mut self, cx: &App) {
-        let Some(session) = self.snapshot.clone() else {
-            self.track_rows.clear();
-            return;
-        };
-        let selected_panel = session.views.active().selected_panel_id.as_ref();
-        let catalog_backed_runs = self
-            .visible_runs
-            .iter()
-            .filter(|run| session.contains_catalog_run(run))
-            .cloned()
-            .collect::<Vec<_>>();
-        let visible_run_count = catalog_backed_runs.len();
-        let selected = self
-            .active_navigation()
-            .and_then(|navigation| navigation.brush())
+            .active_navigation()?
+            .brush()
             .map(|brush| brush.selected());
-        #[cfg(feature = "test-support")]
-        ROW_SCANS.fetch_add(
-            session.views.active().panels.len() as u64,
-            Ordering::Relaxed,
-        );
-        self.track_rows = session
-            .views
-            .active()
-            .panels
-            .iter()
-            .map(|panel| {
-                let frame = track_chart_frame(panel, selected, &catalog_backed_runs);
-                let chart = self.track_charts.get(&panel.panel_id).cloned();
-                let tooltip = chart
-                    .as_ref()
-                    .zip(frame.as_ref())
-                    .and_then(|(chart, frame)| {
-                        self.track_tooltip(&panel.panel_id, frame.snapshot.as_ref(), chart, cx)
-                    });
-                MetricTrackRowSnapshot {
-                    panel: panel.clone(),
-                    chart,
-                    tooltip,
-                    selected: selected_panel == Some(&panel.panel_id),
-                    resizing: self
-                        .metric_resize
-                        .as_ref()
-                        .is_some_and(|resize| resize.panel_id == panel.panel_id),
-                    metric_sidebar_compact: self.metric_sidebar_compact,
-                    visible_run_count,
-                    resolved_run_count: catalog_backed_runs
-                        .iter()
-                        .filter(|run| panel.overview_coverage.contains_key(run))
-                        .count(),
-                    drawable_run_count: drawable_run_count(
-                        frame.as_ref().map(|frame| frame.snapshot.as_ref()),
-                        &catalog_backed_runs,
-                    ),
-                    frame_quality: frame.map(|frame| frame.quality),
-                }
-            })
-            .collect();
+        track_chart_frame(panel, selected, &self.visible_runs)
     }
 
     fn track_tooltip(
@@ -1051,69 +633,45 @@ impl super::AnalysisWorkspace {
         cx: &App,
     ) -> Option<MetricTrackTooltip> {
         let session = self.snapshot.as_ref()?;
-        let baseline = session.views.active().baseline.as_ref();
-        let emphasized_run = self
+        let view = session.views.active();
+        let baseline = view
+            .baseline
+            .as_ref()
+            .filter(|run| self.visible_runs.contains(run));
+        let (hover, axis) = if let Some(run) = self
             .interaction
             .emphasized_run
             .as_ref()
-            .filter(|run| self.visible_runs.contains(run));
-        let locked_sidebar_callout =
-            emphasized_run
-                .zip(self.interaction.locked_cursor)
-                .and_then(|(run, axis)| {
-                    chart
-                        .read(cx)
-                        .points_at_axis(axis)
-                        .into_iter()
-                        .find(|hover| &hover.run_ref == run)
-                });
-        let sidebar_locked = locked_sidebar_callout.is_some();
-        let hover = self.track_hovers.get(panel_id).cloned();
-        let mut callouts = locked_sidebar_callout
-            .map_or_else(
-                || {
-                    if emphasized_run.is_some() {
-                        Vec::new()
-                    } else {
-                        hover.map_or_else(
-                            || {
-                                self.interaction.ruler_hover.map_or_else(Vec::new, |axis| {
-                                    chart.read(cx).points_at_axis(axis)
-                                })
-                            },
-                            |hover| vec![hover],
-                        )
-                    }
-                },
-                |hover| vec![hover],
+            .filter(|run| self.visible_runs.contains(run))
+        {
+            let axis = self.interaction.locked_cursor?;
+            let point = chart
+                .read(cx)
+                .points_at_axis(axis)
+                .into_iter()
+                .find(|hover| &hover.run_ref == run)?;
+            (point, axis)
+        } else if let Some(hover) = self.track_hovers.get(panel_id) {
+            (
+                hover.clone(),
+                self.hover_cursor_axis().unwrap_or(hover.axis_value as f64),
             )
-            .into_iter()
-            .map(|hover| {
-                let delta =
-                    baseline.and_then(|baseline| baseline_delta(snapshot, baseline, &hover));
-                (hover, delta)
-            })
-            .collect::<Vec<_>>();
-        if !sidebar_locked {
-            let pinned = &session.views.active().pinned_runs;
-            callouts.sort_by_key(|(hover, _)| {
-                if baseline == Some(&hover.run_ref) {
-                    0
-                } else if pinned.contains(&hover.run_ref) {
-                    1
-                } else {
-                    2
-                }
-            });
-        }
-        let (hover, delta) = callouts.into_iter().next()?;
-        let run_name = snapshot
-            .series
-            .iter()
-            .find(|curve| curve.run_ref == hover.run_ref)?
-            .run
-            .name
-            .as_str();
+        } else {
+            let axis = self.interaction.ruler_hover?;
+            let point = chart
+                .read(cx)
+                .points_at_axis(axis)
+                .into_iter()
+                .min_by_key(|hover| {
+                    (
+                        baseline != Some(&hover.run_ref),
+                        !view.pinned_runs.contains(&hover.run_ref),
+                    )
+                })?;
+            (point, axis)
+        };
+        let delta = baseline.and_then(|baseline| baseline_delta(snapshot, baseline, &hover, axis));
+        let run_name = snapshot.curve(&hover.run_ref)?.run.name.as_str();
         Some(MetricTrackTooltip {
             x: hover.canvas_position.x,
             y: px(METRIC_TRACK_VERTICAL_PADDING) + hover.canvas_position.y,
@@ -1133,38 +691,44 @@ pub(crate) fn drawable_run_count(
             .series
             .iter()
             .filter(|series| {
-                visible_runs.contains(&series.run_ref) && series.chart_series.is_some()
+                visible_runs.contains(&series.run_ref)
+                    && series
+                        .chart_series
+                        .as_ref()
+                        .is_some_and(|chart| !chart.points().is_empty())
             })
             .count()
     })
 }
 
 pub(crate) fn metric_metadata(
-    visible_run_count: usize,
-    resolved_run_count: usize,
-    drawable_count: usize,
-    quality: Option<CurveFrameQuality>,
-    pending: bool,
+    panel: &MetricPanel,
+    runs: &[RunRef],
+    snapshot: Option<&CurveSnapshot>,
 ) -> String {
-    if resolved_run_count < visible_run_count {
-        return format!("{resolved_run_count}/{visible_run_count} runs · loading");
+    let resolved = runs
+        .iter()
+        .filter(|run| panel.overview_coverage.contains(*run))
+        .count();
+    let counts = format!("{resolved}/{} runs", runs.len());
+    if resolved < runs.len() || panel.is_pending(ReadKind::Overview) {
+        return format!("{counts} · loading");
     }
-    match (quality, pending) {
-        (Some(CurveFrameQuality::Detail), true) => {
-            format!("{resolved_run_count}/{visible_run_count} runs · refining")
-        }
-        (Some(CurveFrameQuality::Detail), false) => {
-            format!("{resolved_run_count}/{visible_run_count} runs · {drawable_count} drawable")
-        }
-        (Some(CurveFrameQuality::Overview), true) => {
-            format!("{resolved_run_count}/{visible_run_count} runs · refining")
-        }
-        (Some(CurveFrameQuality::Overview), false) => {
-            format!("{resolved_run_count}/{visible_run_count} runs · preview")
-        }
-        (None, true) => format!("{resolved_run_count}/{visible_run_count} runs · loading"),
-        (None, false) => format!("{resolved_run_count}/{visible_run_count} runs"),
+    if panel.is_pending(ReadKind::Detail) {
+        return format!("{counts} · refining");
     }
+    let Some(snapshot) = snapshot else {
+        return counts;
+    };
+    if snapshot
+        .series
+        .iter()
+        .any(|curve| runs.contains(&curve.run_ref) && curve.downsampled())
+    {
+        return format!("{counts} · sampled");
+    }
+    let drawable = drawable_run_count(Some(snapshot), runs);
+    format!("{counts} · {drawable} drawable")
 }
 
 fn empty_metric_chart(panel_id: &MetricPanelId) -> gpui::Div {
@@ -1175,13 +739,19 @@ fn empty_metric_chart(panel_id: &MetricPanelId) -> gpui::Div {
 }
 
 impl super::AnalysisWorkspace {
-    pub(crate) fn render_metric_row(
-        row: MetricTrackRowSnapshot,
+    pub(super) fn render_metric_row(
+        &self,
+        index: usize,
         workspace: WeakEntity<Self>,
         theme: super::super::theme::ViewerTheme,
-        cx: &mut App,
+        cx: &App,
     ) -> gpui::Div {
-        let panel = row.panel.clone();
+        let Some(view) = self.snapshot.as_ref().map(|session| session.views.active()) else {
+            return div();
+        };
+        let Some(panel) = view.panels.get(index) else {
+            return div();
+        };
         let row_height = px(panel.row_height);
         let panel_id = panel.panel_id.clone();
         let remove_id = panel_id.clone();
@@ -1189,23 +759,23 @@ impl super::AnalysisWorkspace {
         let drag_id = panel_id.clone();
         let finish_id = panel_id.clone();
         let resize_id = panel_id.clone();
-        let resizing = row.resizing;
-        let selected = row.selected;
-        let visible_run_count = row.visible_run_count;
-        let drawable_count = row.drawable_run_count;
+        let resizing = self
+            .metric_resize
+            .as_ref()
+            .is_some_and(|resize| resize.panel_id == panel_id);
+        let selected = view.selected_panel_id.as_ref() == Some(&panel_id);
+        let frame = self.track_frame(panel);
         let metadata = metric_metadata(
-            visible_run_count,
-            row.resolved_run_count,
-            drawable_count,
-            row.frame_quality,
-            panel.is_pending(ReadKind::Overview) || panel.is_pending(ReadKind::Detail),
+            panel,
+            &self.visible_runs,
+            frame.as_ref().map(|frame| frame.snapshot.as_ref()),
         );
-        let track = Self::render_metric_track(&row, workspace.clone(), theme, cx);
-        let metric_sidebar_width = if row.metric_sidebar_compact {
-            px(48.)
-        } else {
-            theme.spacing.sidebar_width
-        };
+        let chart = self.track_charts.get(&panel_id);
+        let tooltip = chart
+            .zip(frame.as_ref())
+            .and_then(|(chart, frame)| self.track_tooltip(&panel_id, &frame.snapshot, chart, cx));
+        let track = Self::render_metric_track(panel, chart, tooltip, workspace.clone(), theme);
+        let metric_sidebar_width = self.metric_sidebar_width(theme);
         let select_workspace = workspace.clone();
         let remove_workspace = workspace.clone();
         let drag_workspace = workspace.clone();
@@ -1371,18 +941,15 @@ impl super::AnalysisWorkspace {
                 ),
             )
     }
-    pub(crate) fn render_metric_track(
-        row: &MetricTrackRowSnapshot,
+    fn render_metric_track(
+        panel: &MetricPanel,
+        chart: Option<&gpui::Entity<chart::DetailChart>>,
+        tooltip: Option<MetricTrackTooltip>,
         workspace: WeakEntity<Self>,
         theme: super::super::theme::ViewerTheme,
-        _cx: &mut App,
     ) -> gpui::Div {
-        let panel = &row.panel;
         let panel_id = panel.panel_id.clone();
-        if row.visible_run_count == 0 {
-            return empty_metric_chart(&panel_id);
-        }
-        if row.chart.is_none() {
+        let Some(chart) = chart.cloned() else {
             let message = if panel.is_pending(ReadKind::Detail) {
                 Some("Loading viewport…")
             } else if panel.is_pending(ReadKind::Overview) {
@@ -1401,12 +968,6 @@ impl super::AnalysisWorkspace {
                 .text_xs()
                 .text_color(theme.colors.text_muted)
                 .child(message);
-        }
-        if row.drawable_run_count == 0 {
-            return empty_metric_chart(&panel_id);
-        }
-        let Some(chart) = row.chart.clone() else {
-            return empty_metric_chart(&panel_id);
         };
         let hit_panel = panel_id.clone();
         let zoom_panel = panel_id.clone();
@@ -1415,7 +976,7 @@ impl super::AnalysisWorkspace {
         let zoom_workspace = workspace.clone();
         let leave_workspace = workspace;
         let callout_panel = panel_id.clone();
-        let tooltip = row.tooltip.clone().map(move |tooltip| {
+        let tooltip = tooltip.map(move |tooltip| {
             let x = tooltip.x;
             let y = tooltip.y;
             let align_left = tooltip.align_left;
@@ -1541,10 +1102,6 @@ impl super::AnalysisWorkspace {
     }
     pub(crate) fn sync_track_charts(&mut self, cx: &mut Context<Self>) {
         let visible_runs: Rc<[RunRef]> = self.visible_runs.clone().into();
-        let selected = self
-            .active_navigation()
-            .and_then(|navigation| navigation.brush())
-            .map(|brush| brush.selected());
         let Some(session) = self.snapshot.clone() else {
             return;
         };
@@ -1579,28 +1136,44 @@ impl super::AnalysisWorkspace {
                 }
             });
         }
-        let panels = session.views.active().panels.clone();
-        for panel in panels {
-            let Some(chart) = self.track_charts.get(&panel.panel_id).cloned() else {
+        let visible = self.track_viewport.visible.clone();
+        let panels = &session.views.active().panels;
+        let visible = &panels[visible.start.min(panels.len())..visible.end.min(panels.len())];
+        let is_visible = |id: &MetricPanelId| visible.iter().any(|panel| &panel.panel_id == id);
+        self.track_charts.retain(|id, _| is_visible(id));
+        self.track_hovers.retain(|id, _| is_visible(id));
+        for panel in visible {
+            let Some(frame) = self.track_frame(panel) else {
+                self.track_charts.remove(&panel.panel_id);
+                self.track_hovers.remove(&panel.panel_id);
                 continue;
             };
-            let Some(frame) = track_chart_frame(&panel, selected, &visible_runs) else {
-                continue;
-            };
-            chart.update(cx, |chart, cx| {
-                let changed = chart.update(
-                    frame.snapshot,
-                    frame.revision,
-                    frame.viewport,
-                    baseline.clone(),
-                    emphasized_run.clone(),
-                    Rc::clone(&visible_runs),
-                );
-                if changed {
-                    cx.notify();
-                }
-            });
+            if let Some(chart) = self.track_charts.get(&panel.panel_id) {
+                chart.update(cx, |chart, cx| {
+                    if chart.update(
+                        frame.snapshot,
+                        frame.revision,
+                        frame.viewport,
+                        baseline.clone(),
+                        emphasized_run.clone(),
+                        Rc::clone(&visible_runs),
+                    ) {
+                        cx.notify();
+                    }
+                });
+            } else {
+                let chart = cx.new(|_| {
+                    chart::DetailChart::new(
+                        frame.snapshot,
+                        frame.revision,
+                        frame.viewport,
+                        baseline.clone(),
+                        emphasized_run.clone(),
+                        Rc::clone(&visible_runs),
+                    )
+                });
+                self.track_charts.insert(panel.panel_id.clone(), chart);
+            }
         }
-        self.rebuild_track_rows(cx);
     }
 }

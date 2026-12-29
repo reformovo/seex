@@ -4,9 +4,8 @@ use std::path::{Path, PathBuf};
 
 use toml::Table;
 
-use crate::storage::bootstrap::CatalogBackend;
+use crate::storage::bootstrap::NativeStorageConfig;
 
-const MAX_METRIC_QUEUE_CAPACITY: i64 = 1_048_576;
 const CONFIG_SCHEMA_VERSION: i64 = 1;
 
 struct ConfigDocument {
@@ -20,25 +19,52 @@ struct ConfigLayers {
 }
 
 impl ConfigLayers {
-    fn documents(&self) -> impl Iterator<Item = &ConfigDocument> {
-        [self.project.as_ref(), self.global.as_ref()]
+    fn setting(&self, key: &str) -> Result<Option<(&str, &Path)>, InitConfigError> {
+        for document in [self.project.as_ref(), self.global.as_ref()]
             .into_iter()
             .flatten()
+        {
+            if let Some(value) = document.table.get(key) {
+                let value = value
+                    .as_str()
+                    .ok_or_else(|| invalid(format!("config.toml {key} must be a string")))?;
+                return Ok(Some((value, &document.base_path)));
+            }
+        }
+        Ok(None)
     }
-}
 
-pub struct ResolvedInitConfig {
-    pub catalog_backend: CatalogBackend,
-    pub catalog_path: Option<PathBuf>,
-    pub data_path: Option<PathBuf>,
-    pub metric_queue_capacity: usize,
-}
+    fn path(
+        &self,
+        key: &str,
+        explicit: Option<PathBuf>,
+    ) -> Result<Option<PathBuf>, InitConfigError> {
+        if let Some(path) = explicit {
+            require_local_path(key, &path)?;
+            return Ok(Some(path));
+        }
+        let Some((value, base)) = self.setting(key)? else {
+            return Ok(None);
+        };
+        require_local_path(key, Path::new(value))?;
+        Ok(Some(base.join(value)))
+    }
 
-/// Storage paths and catalog backend resolved without object-store credentials.
-pub struct ResolvedStorageConfig {
-    pub catalog_backend: CatalogBackend,
-    pub catalog_path: Option<PathBuf>,
-    pub data_path: Option<PathBuf>,
+    fn validate_backend(&self, explicit: Option<&str>) -> Result<(), InitConfigError> {
+        let name = match explicit {
+            Some(backend) => backend,
+            None => self
+                .setting("catalog_backend")?
+                .map_or("sqlite", |(value, _)| value),
+        };
+        match name {
+            "sqlite" => Ok(()),
+            "duckdb" => Err(invalid(
+                "catalog_backend must be 'sqlite'; other catalog backends are not supported",
+            )),
+            _ => Err(invalid(format!("unsupported catalog_backend: {name}"))),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,59 +87,34 @@ pub enum InitConfigError {
     Invalid(String),
 }
 
-pub fn resolve_init_config(
+fn require_local_path(key: &str, path: &Path) -> Result<(), InitConfigError> {
+    let path = path.to_string_lossy();
+    // pathlib can collapse "s3://bucket" to "s3:/bucket". Keep drive letters local.
+    let normalized_uri = path.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.len() > 1 && !scheme.contains(['/', '\\']) && rest.starts_with(['/', '\\'])
+    });
+    if path.contains("://") || normalized_uri {
+        return Err(invalid(format!("{key} must be a local filesystem path")));
+    }
+    Ok(())
+}
+
+/// Explicit builder options win over project and global settings, per key.
+pub fn resolve_storage_config(
     root_path: &Path,
-    data_path: Option<PathBuf>,
     catalog_backend: Option<&str>,
     catalog_path: Option<PathBuf>,
-    metric_queue_capacity: i64,
-) -> Result<ResolvedInitConfig, InitConfigError> {
-    let layers = load_config_layers(root_path)?;
-    let storage = resolve_storage_config_from_layers(
+    data_path: Option<PathBuf>,
+) -> Result<NativeStorageConfig, InitConfigError> {
+    require_local_path("root_path", root_path)?;
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let layers = load_config_layers_from(root_path, home.as_deref())?;
+    layers.validate_backend(catalog_backend)?;
+    Ok(NativeStorageConfig::new(
         root_path,
-        data_path,
-        catalog_backend,
-        catalog_path,
-        &layers,
-    )?;
-    let metric_queue_capacity = validate_metric_queue_capacity(metric_queue_capacity)?;
-
-    Ok(ResolvedInitConfig {
-        catalog_backend: storage.catalog_backend,
-        catalog_path: storage.catalog_path,
-        data_path: storage.data_path,
-        metric_queue_capacity,
-    })
-}
-
-/// Resolves native catalog and data paths from layered configuration.
-///
-/// # Errors
-///
-/// Returns [`InitConfigError`] when the project configuration cannot be read or
-/// contains an invalid catalog backend or path.
-fn resolve_storage_config_from_layers(
-    root_path: &Path,
-    data_path: Option<PathBuf>,
-    catalog_backend: Option<&str>,
-    catalog_path: Option<PathBuf>,
-    layers: &ConfigLayers,
-) -> Result<ResolvedStorageConfig, InitConfigError> {
-    let data_path = resolve_layered_data_path(root_path, data_path, layers)?;
-    let catalog_backend = resolve_layered_catalog_backend(catalog_backend, layers)?;
-    let catalog_path = resolve_layered_catalog_path(root_path, catalog_path, layers)?;
-    validate_path_configuration(data_path.as_deref(), catalog_path.as_deref())?;
-
-    Ok(ResolvedStorageConfig {
-        catalog_backend,
-        catalog_path,
-        data_path,
-    })
-}
-
-fn load_config_layers(root_path: &Path) -> Result<ConfigLayers, InitConfigError> {
-    let home_path = std::env::var_os("HOME").map(PathBuf::from);
-    load_config_layers_from(root_path, home_path.as_deref())
+        layers.path("catalog_path", catalog_path)?,
+        layers.path("data_path", data_path)?,
+    ))
 }
 
 fn load_config_layers_from(
@@ -155,166 +156,6 @@ fn load_config_document(
     }
 }
 
-fn resolve_layered_data_path(
-    root_path: &Path,
-    explicit: Option<PathBuf>,
-    layers: &ConfigLayers,
-) -> Result<Option<PathBuf>, InitConfigError> {
-    if explicit.is_some() {
-        return resolve_data_path(root_path, explicit, None);
-    }
-    for document in layers.documents() {
-        let value = resolve_data_path(&document.base_path, None, Some(&document.table))?;
-        if value.is_some() {
-            return Ok(value);
-        }
-    }
-    Ok(None)
-}
-
-fn resolve_layered_catalog_backend(
-    explicit: Option<&str>,
-    layers: &ConfigLayers,
-) -> Result<CatalogBackend, InitConfigError> {
-    if explicit.is_some() {
-        return resolve_catalog_backend(explicit, None);
-    }
-    for document in layers.documents() {
-        if document.table.contains_key("catalog_backend") {
-            return resolve_catalog_backend(None, Some(&document.table));
-        }
-    }
-    resolve_catalog_backend(None, None)
-}
-
-fn resolve_layered_catalog_path(
-    root_path: &Path,
-    explicit: Option<PathBuf>,
-    layers: &ConfigLayers,
-) -> Result<Option<PathBuf>, InitConfigError> {
-    if explicit.is_some() {
-        return resolve_catalog_path(root_path, explicit, None);
-    }
-    for document in layers.documents() {
-        let value = resolve_catalog_path(&document.base_path, None, Some(&document.table))?;
-        if value.is_some() {
-            return Ok(value);
-        }
-    }
-    Ok(None)
-}
-
-fn resolve_data_path(
-    root_path: &Path,
-    explicit: Option<PathBuf>,
-    config: Option<&Table>,
-) -> Result<Option<PathBuf>, InitConfigError> {
-    if explicit.is_some() {
-        return Ok(explicit);
-    }
-    config
-        .map(|config| optional_string(config, "data_path", "config.toml data_path"))
-        .transpose()
-        .map(|value| {
-            value
-                .flatten()
-                .map(PathBuf::from)
-                .map(|path| resolve_config_path(root_path, path))
-        })
-}
-
-fn resolve_catalog_backend(
-    explicit: Option<&str>,
-    config: Option<&Table>,
-) -> Result<CatalogBackend, InitConfigError> {
-    let configured = if explicit.is_some() {
-        None
-    } else {
-        config
-            .map(|config| optional_string(config, "catalog_backend", "config.toml catalog_backend"))
-            .transpose()?
-            .flatten()
-    };
-    let name = explicit.or(configured.as_deref()).unwrap_or("sqlite");
-    let backend = CatalogBackend::from_name(name)
-        .ok_or_else(|| invalid(format!("unsupported catalog_backend: {name}")))?;
-    if backend != CatalogBackend::Sqlite {
-        return Err(invalid(
-            "catalog_backend must be 'sqlite'; other catalog backends are not supported",
-        ));
-    }
-    Ok(backend)
-}
-
-fn resolve_catalog_path(
-    root_path: &Path,
-    explicit: Option<PathBuf>,
-    config: Option<&Table>,
-) -> Result<Option<PathBuf>, InitConfigError> {
-    if explicit.is_some() {
-        return Ok(explicit);
-    }
-    config
-        .map(|config| optional_string(config, "catalog_path", "config.toml catalog_path"))
-        .transpose()
-        .map(|value| {
-            value
-                .flatten()
-                .map(PathBuf::from)
-                .map(|path| resolve_config_path(root_path, path))
-        })
-}
-
-fn resolve_config_path(root_path: &Path, path: PathBuf) -> PathBuf {
-    if path.is_absolute() || is_uri_path(&path) {
-        path
-    } else {
-        root_path.join(path)
-    }
-}
-
-fn validate_path_configuration(
-    data_path: Option<&Path>,
-    catalog_path: Option<&Path>,
-) -> Result<(), InitConfigError> {
-    if data_path.is_some_and(is_uri_path) {
-        return Err(invalid("data_path must be a local filesystem path"));
-    }
-    if catalog_path.is_some_and(is_uri_path) {
-        return Err(invalid("catalog_path must be a local filesystem path"));
-    }
-    Ok(())
-}
-
-fn validate_metric_queue_capacity(value: i64) -> Result<usize, InitConfigError> {
-    if !(1..=MAX_METRIC_QUEUE_CAPACITY).contains(&value) {
-        return Err(invalid(
-            "metric_queue_capacity must be between 1 and 1048576",
-        ));
-    }
-    usize::try_from(value)
-        .map_err(|_| invalid("metric_queue_capacity must be between 1 and 1048576"))
-}
-
-fn optional_string(
-    config: &Table,
-    key: &str,
-    label: &str,
-) -> Result<Option<String>, InitConfigError> {
-    let Some(value) = config.get(key) else {
-        return Ok(None);
-    };
-    value
-        .as_str()
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| invalid(format!("{label} must be a string")))
-        .map(Some)
-}
-
-fn is_uri_path(path: &Path) -> bool {
-    path.to_string_lossy().contains("://")
-}
-
 fn invalid(message: impl Into<String>) -> InitConfigError {
     InitConfigError::Invalid(message.into())
 }
@@ -323,8 +164,14 @@ fn invalid(message: impl Into<String>) -> InitConfigError {
 mod tests {
     use super::*;
 
-    fn parse_config(raw: &str) -> Table {
-        raw.parse::<Table>().expect("test config should parse")
+    fn project_config(raw: &str) -> ConfigLayers {
+        ConfigLayers {
+            project: Some(ConfigDocument {
+                table: raw.parse().unwrap(),
+                base_path: PathBuf::from("project"),
+            }),
+            global: None,
+        }
     }
 
     fn test_directory(name: &str) -> PathBuf {
@@ -348,12 +195,9 @@ mod tests {
         )?;
 
         let layers = load_config_layers_from(&root, Some(&home))?;
+        layers.validate_backend(None)?;
         assert_eq!(
-            resolve_layered_catalog_backend(None, &layers)?,
-            CatalogBackend::Sqlite
-        );
-        assert_eq!(
-            resolve_layered_data_path(&root, None, &layers)?,
+            layers.path("data_path", None)?,
             Some(root.join(".seex/data"))
         );
         let global_only = ConfigLayers {
@@ -361,9 +205,10 @@ mod tests {
             project: None,
         };
         assert_eq!(
-            resolve_layered_catalog_path(&root, None, &global_only)?,
+            global_only.path("catalog_path", None)?,
             Some(home.join(".seex/global-catalog.ducklake"))
         );
+        assert!(global_only.validate_backend(None).is_err());
         fs::remove_dir_all(base)?;
         Ok(())
     }
@@ -387,85 +232,81 @@ mod tests {
     }
 
     #[test]
-    fn catalog_config_merges_explicit_values_over_file_values() {
-        let config = parse_config(
+    fn catalog_config_merges_explicit_values_over_file_values() -> Result<(), InitConfigError> {
+        let config = project_config(
             r#"
-            catalog_backend = "sqlite"
+            catalog_backend = "duckdb"
             catalog_path = "configured/catalog.sqlite"
-            "#,
+        "#,
         );
-
-        let backend = resolve_catalog_backend(Some("sqlite"), Some(&config))
-            .expect("explicit catalog backend should resolve");
-        let path = resolve_catalog_path(
-            Path::new("project"),
-            Some(PathBuf::from("explicit/catalog.db")),
-            Some(&config),
-        )
-        .expect("explicit catalog path should resolve");
-
-        assert_eq!(backend, CatalogBackend::Sqlite);
-        assert_eq!(path, Some(PathBuf::from("explicit/catalog.db")));
+        config.validate_backend(Some("sqlite"))?;
+        assert_eq!(
+            config.path("catalog_path", Some(PathBuf::from("explicit/catalog.db")))?,
+            Some(PathBuf::from("explicit/catalog.db"))
+        );
+        Ok(())
     }
 
     #[test]
-    fn catalog_config_uses_file_values_or_sqlite_defaults() {
-        let config = parse_config(
+    fn catalog_config_uses_file_values_or_sqlite_defaults() -> Result<(), InitConfigError> {
+        let config = project_config(
             r#"
             catalog_backend = "sqlite"
             catalog_path = "configured/catalog.sqlite"
-            "#,
+        "#,
         );
-
-        let configured_backend = resolve_catalog_backend(None, Some(&config))
-            .expect("configured catalog backend should resolve");
-        let configured_path = resolve_catalog_path(Path::new("project"), None, Some(&config))
-            .expect("configured catalog path should resolve");
-        let default_backend =
-            resolve_catalog_backend(None, None).expect("default catalog backend should resolve");
-
-        assert_eq!(configured_backend, CatalogBackend::Sqlite);
+        config.validate_backend(None)?;
         assert_eq!(
-            configured_path,
+            config.path("catalog_path", None)?,
             Some(PathBuf::from("project/configured/catalog.sqlite"))
         );
-        assert_eq!(default_backend, CatalogBackend::Sqlite);
+        project_config("").validate_backend(None)?;
+        assert_eq!(
+            NativeStorageConfig::new(Path::new("project"), None, None).catalog_path(),
+            Path::new("project/.seex/catalog.sqlite")
+        );
+        Ok(())
     }
 
     #[test]
     fn catalog_config_rejects_invalid_file_values() {
-        let wrong_type = parse_config("catalog_backend = 123");
-        let unsupported = parse_config("catalog_backend = \"postgres\"");
-
-        let wrong_type_error = resolve_catalog_backend(None, Some(&wrong_type))
-            .expect_err("non-string catalog backend should fail");
-        let unsupported_error = resolve_catalog_backend(None, Some(&unsupported))
-            .expect_err("unsupported catalog backend should fail");
-
+        let wrong_type = project_config("catalog_backend = 123");
+        let unsupported = project_config("catalog_backend = 'postgres'");
         assert_eq!(
-            wrong_type_error.to_string(),
+            wrong_type.validate_backend(None).unwrap_err().to_string(),
             "config.toml catalog_backend must be a string"
         );
         assert_eq!(
-            unsupported_error.to_string(),
+            unsupported.validate_backend(None).unwrap_err().to_string(),
             "unsupported catalog_backend: postgres"
         );
+    }
+
+    #[test]
+    fn normalized_uris_are_not_local_paths() {
+        for path in ["C:/runs", r"C:\runs", "./results/loss", "./my:project/runs"] {
+            assert!(require_local_path("root_path", Path::new(path)).is_ok());
+        }
+        for path in [
+            "s3:/bucket/runs",
+            r"s3:\bucket\runs",
+            "https://example.com/data",
+        ] {
+            assert!(require_local_path("root_path", Path::new(path)).is_err());
+        }
     }
 
     #[test]
     fn init_config_rejects_remote_data_path() {
         let root_path = std::env::temp_dir().join(format!("seex-config-{}", uuid::Uuid::new_v4()));
 
-        let error = match resolve_init_config(
+        let error = resolve_storage_config(
             &root_path,
-            Some(PathBuf::from("s3://bucket/seex")),
             Some("sqlite"),
             None,
-            1024,
-        ) {
-            Ok(_) => panic!("remote data paths must be rejected in the local-only store"),
-            Err(error) => error,
-        };
+            Some(PathBuf::from("s3://bucket/seex")),
+        )
+        .expect_err("remote data paths must be rejected in the local-only store");
 
         assert_eq!(
             error.to_string(),

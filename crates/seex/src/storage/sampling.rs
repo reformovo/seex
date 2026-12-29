@@ -1,157 +1,152 @@
-//! Arrow result consumption shared by native LTTB query paths.
-//! The SQL shape is five point columns after non-finite values are filtered out,
-//! so the materialized row count is the reducible point count.
-use super::{
-    StorageError,
-    lttb::{OrderedLttb, Point},
-};
-use duckdb::{
-    Statement, ToSql,
-    arrow::{
-        array::{Array, Float64Array, Int64Array},
-        record_batch::RecordBatch,
-    },
-};
+//! Select real observations with Largest Triangle Three Buckets (LTTB).
+use super::StorageError;
+use duckdb::{Params, Statement};
 
-#[derive(Clone, Debug)]
-pub(crate) struct Observation {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Observation {
     pub step: i64,
     pub timestamp_millis: i64,
     pub value_f64: f64,
     pub ingested_at_millis: i64,
-    pub axis_value: i64,
-}
-impl Point for Observation {
-    fn axis(&self) -> i64 {
-        self.axis_value
-    }
-    fn value(&self) -> f64 {
-        self.value_f64
-    }
 }
 
-pub(crate) struct Selection {
+pub(super) struct Selection {
     pub points: Vec<Observation>,
     pub source_count: u64,
 }
 
-pub(crate) struct SelectionTimings {
-    pub execute: std::time::Duration,
-    pub fetch: std::time::Duration,
-    pub arrow: std::time::Duration,
-    pub rows: std::time::Duration,
-    pub finish: std::time::Duration,
-    pub consume: std::time::Duration,
-}
-
-fn invalid(message: impl ToString) -> StorageError {
+fn invalid(message: &'static str) -> StorageError {
     StorageError::Storage {
-        operation: "native LTTB result selection",
-        name: "Arrow query result".into(),
-        source: std::io::Error::new(std::io::ErrorKind::InvalidData, message.to_string()),
+        operation: "sampling metric observations",
+        name: "query result".into(),
+        source: std::io::Error::new(std::io::ErrorKind::InvalidData, message),
     }
 }
-fn integer(batch: &RecordBatch, index: usize) -> Result<&Int64Array, StorageError> {
-    batch
-        .column(index)
-        .as_any()
-        .downcast_ref::<Int64Array>()
-        .ok_or_else(|| invalid("expected BIGINT point column"))
-}
 
-pub(crate) fn select(
+pub(super) fn select(
     statement: &mut Statement<'_>,
-    values: &[Box<dyn ToSql>],
+    values: impl Params,
     budget: usize,
 ) -> Result<Selection, StorageError> {
-    select_timed(statement, values, budget).map(|(selection, _)| selection)
+    let rows = statement.query(values)?;
+    let result = rows
+        .as_ref()
+        .ok_or_else(|| invalid("missing query result"))?;
+    if result.column_count() != 4 {
+        return Err(invalid("expected four point columns"));
+    }
+    // Use this result's count for buckets. A second query could see newer reports.
+    let count = result.row_count();
+    let input = rows.mapped(|row| {
+        Ok(Observation {
+            step: row.get(0)?,
+            timestamp_millis: row.get(1)?,
+            value_f64: row.get(2)?,
+            ingested_at_millis: row.get(3)?,
+        })
+    });
+    let points = sample(input, count, budget)?;
+    Ok(Selection {
+        points,
+        source_count: count as u64,
+    })
 }
 
-pub(crate) fn select_timed(
-    statement: &mut Statement<'_>,
-    values: &[Box<dyn ToSql>],
+fn sample(
+    mut input: impl Iterator<Item = duckdb::Result<Observation>>,
+    count: usize,
     budget: usize,
-) -> Result<(Selection, SelectionTimings), StorageError> {
-    let started = std::time::Instant::now();
-    statement.execute(duckdb::params_from_iter(values.iter().map(|v| v.as_ref())))?;
-    let expected_rows = statement.row_count();
-    let execute = started.elapsed();
-    super::bootstrap::record_write_timing("native_execute", execute);
-    let consume_started = std::time::Instant::now();
-    let mut consumed = 0;
-    let mut fetch = std::time::Duration::ZERO;
-    let mut arrow = std::time::Duration::ZERO;
-    let mut rows = std::time::Duration::ZERO;
-    // Same materialized result API as query_arrow, but exposes the exact result
-    // row count before selection. A failed fetch cannot masquerade as complete EOF.
-    let mut reducer = OrderedLttb::new(expected_rows, budget);
-    loop {
-        let started = std::time::Instant::now();
-        let Some(chunk) = statement.step()? else {
-            break;
-        };
-        fetch += started.elapsed();
-        let started = std::time::Instant::now();
-        let batch = RecordBatch::from(&chunk);
-        arrow += started.elapsed();
-        if batch.num_rows() == 0 {
-            continue;
+) -> Result<Vec<Observation>, StorageError> {
+    if budget < 2 {
+        return Err(invalid("a chart needs space for both endpoints"));
+    }
+    let mut previous_step = None;
+    let mut read = || {
+        let point = input
+            .next()
+            .ok_or_else(|| invalid("missing observation"))??;
+        if !point.value_f64.is_finite() {
+            return Err(invalid("non-finite observation"));
         }
-        if batch.num_columns() != 5 {
-            return Err(invalid("expected five result columns"));
+        if previous_step.is_some_and(|step| step > point.step) {
+            return Err(invalid("observations must be ordered by Step"));
         }
-        let cols = [
-            integer(&batch, 0)?,
-            integer(&batch, 1)?,
-            integer(&batch, 3)?,
-            integer(&batch, 4)?,
-        ];
-        let ys = batch
-            .column(2)
-            .as_any()
-            .downcast_ref::<Float64Array>()
-            .ok_or_else(|| invalid("expected DOUBLE values"))?;
-        let started = std::time::Instant::now();
-        for index in 0..batch.num_rows() {
-            if cols.iter().any(|column| column.is_null(index)) || ys.is_null(index) {
-                return Err(invalid("NULL observation field"));
-            }
-            let point = Observation {
-                step: cols[0].value(index),
-                timestamp_millis: cols[1].value(index),
-                value_f64: ys.value(index),
-                ingested_at_millis: cols[2].value(index),
-                axis_value: cols[3].value(index),
+        previous_step = Some(point.step);
+        Ok(point)
+    };
+    let mut points = Vec::with_capacity(count.min(budget));
+    if count <= budget {
+        for _ in 0..count {
+            points.push(read()?);
+        }
+    } else if budget == 2 {
+        points.push(read()?);
+        for _ in 1..count - 1 {
+            read()?;
+        }
+        points.push(read()?);
+    } else {
+        let first = read()?;
+        points.push(first);
+        // Split only the interior. Integer boundaries keep the last candidate
+        // in its bucket even when (count - 2) / buckets rounds down in f64.
+        let buckets = budget - 2;
+        let boundary = |i: usize| (i as u128 * (count - 2) as u128 / buckets as u128) as usize;
+        let mut current = Vec::new();
+        let mut next = Vec::new();
+        for i in 0..=buckets {
+            let size = if i == buckets {
+                1
+            } else {
+                boundary(i + 1) - boundary(i)
             };
-            reducer
-                .push(point)
-                .map_err(|error| invalid(format!("{error:?}")))?;
+            next.clear();
+            for _ in 0..size {
+                next.push(read()?);
+            }
+            if i > 0 {
+                points.push(largest_triangle(
+                    first.step,
+                    points[i - 1],
+                    &current,
+                    &next,
+                )?);
+            }
+            std::mem::swap(&mut current, &mut next);
         }
-        rows += started.elapsed();
-        consumed += batch.num_rows();
+        points.push(current[0]); // The final singleton bucket is the endpoint.
     }
-    if consumed != expected_rows {
-        return Err(invalid("incomplete Arrow result"));
+    if input.next().is_some() {
+        return Err(invalid("unexpected extra observation"));
     }
-    let started = std::time::Instant::now();
-    let points = reducer.finish().map_err(|e| invalid(format!("{e:?}")))?;
-    let finish = started.elapsed();
-    let consume = consume_started.elapsed();
-    super::bootstrap::record_write_timing("native_consume", consume);
-    Ok((
-        Selection {
-            points,
-            source_count: expected_rows as u64,
-        },
-        SelectionTimings {
-            execute,
-            fetch,
-            arrow,
-            rows,
-            finish,
-            consume,
-        },
-    ))
+    Ok(points)
+}
+
+fn largest_triangle(
+    origin: i64,
+    previous: Observation,
+    candidates: &[Observation],
+    next: &[Observation],
+) -> Result<Observation, StorageError> {
+    // Translate before converting to f64 so neighboring large Steps stay distinct.
+    let x = |p: &Observation| (i128::from(p.step) - i128::from(origin)) as f64;
+    let mean_x = next.iter().map(x).sum::<f64>() / next.len() as f64;
+    let mean_y = next.iter().map(|p| p.value_f64).sum::<f64>() / next.len() as f64;
+    let ax = x(&previous);
+    let ay = previous.value_f64;
+    let mut best = candidates[0];
+    let mut largest = f64::NEG_INFINITY;
+    for point in candidates {
+        let area = ((ax - mean_x) * (point.value_f64 - ay) - (ax - x(point)) * (mean_y - ay)).abs();
+        if !area.is_finite() {
+            return Err(invalid("triangle area overflow"));
+        }
+        if area > largest {
+            largest = area;
+            best = *point;
+        }
+    }
+    Ok(best)
 }
 
 #[cfg(test)]
@@ -159,55 +154,104 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arrow_batches_match_reference_and_preserve_payloads()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn the_last_interior_observation_can_be_the_peak() -> Result<(), StorageError> {
         let connection = duckdb::Connection::open_in_memory()?;
-        let sql = "SELECT n//2, 10000-n, (n%97)::DOUBLE, 20000+n, n//2
+        let mut statement = connection
+            .prepare("SELECT i, i, IF(i = 15, 100, 0)::DOUBLE, i FROM range(17) t(i) ORDER BY i")?;
+        let selected = select(&mut statement, [], 13)?;
+        assert_eq!(selected.points.len(), 13);
+        assert_eq!(selected.points[11].step, 15);
+        assert_eq!(selected.points[12].step, 16);
+        Ok(())
+    }
+
+    #[test]
+    fn selection_preserves_real_payloads_across_result_batches() -> Result<(), StorageError> {
+        let connection = duckdb::Connection::open_in_memory()?;
+        let sql = "SELECT n//2, 10000-n, (n%97)::DOUBLE, 20000+n
                    FROM range(10000) t(n) WHERE n NOT IN (3,5) ORDER BY n";
-        let mut probe = connection.prepare(sql)?;
-        probe.execute([])?;
-        let mut chunks = 0;
-        while probe.step()?.is_some() {
-            chunks += 1;
-        }
-        assert!(chunks > 1, "fixture must cross Arrow batch boundaries");
-        let mut statement = connection.prepare(sql)?;
-        let selected = select(&mut statement, &[], 64)?;
-        let original = (0_i64..10000)
-            .filter(|n| *n != 3 && *n != 5)
-            .collect::<Vec<_>>();
-        let axes = original.iter().map(|n| n / 2).collect::<Vec<_>>();
-        let values = original.iter().map(|n| (n % 97) as f64).collect::<Vec<_>>();
-        let expected = crate::storage::lttb::select_indices(&axes, &values, 64)
-            .map_err(|error| format!("reference selection failed: {error:?}"))?;
+        let selected = select(&mut connection.prepare(sql)?, [], 64)?;
         assert_eq!(selected.source_count, 9998);
-        assert_eq!(selected.points.len(), expected.len());
-        for (point, index) in selected.points.iter().zip(expected) {
-            let n = original[index];
-            assert_eq!(
-                (
-                    point.step,
-                    point.axis_value,
-                    point.timestamp_millis,
-                    point.ingested_at_millis
-                ),
-                (n / 2, n / 2, 10000 - n, 20000 + n)
-            );
+        assert_eq!(selected.points.len(), 64);
+        assert_eq!(selected.points[0].timestamp_millis, 10000);
+        assert_eq!(selected.points[63].timestamp_millis, 1);
+        for point in selected.points {
+            let n = 10000 - point.timestamp_millis;
+            assert_ne!(n, 3);
+            assert_ne!(n, 5);
+            assert_eq!(point.step, n / 2);
+            assert_eq!(point.ingested_at_millis, 20000 + n);
             assert_eq!(point.value_f64.to_bits(), ((n % 97) as f64).to_bits());
         }
         Ok(())
+    }
+
+    fn point(step: i64, value: f64) -> Observation {
+        Observation {
+            step,
+            value_f64: value,
+            timestamp_millis: step,
+            ingested_at_millis: step,
+        }
+    }
+
+    #[test]
+    fn selection_preserves_endpoints_order_and_small_series() {
+        for count in 0..80 {
+            let input = (0..count)
+                .map(|i| point(i as i64 / 3, (i as f64).sin()))
+                .collect::<Vec<_>>();
+            for budget in 2..85 {
+                let selected = sample(input.iter().copied().map(Ok), count, budget).unwrap();
+                assert_eq!(selected.len(), count.min(budget));
+                assert_eq!(selected.first(), input.first());
+                assert_eq!(selected.last(), input.last());
+                let mut available = input.iter();
+                for point in &selected {
+                    assert!(available.any(|item| item == point));
+                }
+                if count <= budget {
+                    assert_eq!(selected, input);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_keeps_a_peak_among_repeated_large_steps() {
+        let start = 9_007_199_254_740_993_i64;
+        let input = [
+            point(start, 0.),
+            point(start + 1, -3.),
+            point(start + 1, 2.),
+            point(start + 1, 8.),
+            point(start + 2, 0.),
+            point(start + 3, 0.),
+        ];
+        let selected = sample(input.into_iter().map(Ok), input.len(), 4).unwrap();
+        assert_eq!(selected, [input[0], input[1], input[3], input[5]]);
+    }
+
+    #[test]
+    fn rejects_inconsistent_counts_unordered_input_and_overflow() {
+        let input = [point(1, 0.), point(2, 1.)];
+        assert!(sample(input.into_iter().map(Ok), 1, 2).is_err());
+        assert!(sample(input.into_iter().map(Ok), 3, 2).is_err());
+        assert!(sample(input.into_iter().rev().map(Ok), 2, 2).is_err());
+        let large = [point(0, 0.), point(1, f64::MAX), point(2, 0.), point(3, 0.)];
+        assert!(sample(large.into_iter().map(Ok), 4, 3).is_err());
     }
 
     #[test]
     fn non_finite_values_are_rejected_when_the_sql_filter_is_missing()
     -> Result<(), Box<dyn std::error::Error>> {
         let connection = duckdb::Connection::open_in_memory()?;
-        let sql = "SELECT 1::BIGINT, 1::BIGINT, 'NaN'::DOUBLE, 1::BIGINT, 1::BIGINT";
-        let result = select(&mut connection.prepare(sql)?, &[], 4);
+        let sql = "SELECT 1::BIGINT, 1::BIGINT, 'NaN'::DOUBLE, 1::BIGINT";
+        let result = select(&mut connection.prepare(sql)?, [], 4);
         let Err(error) = result else {
             return Err("non-finite input must not be silently reduced".into());
         };
-        assert!(format!("{error:?}").contains("NonFiniteValue"));
+        assert!(format!("{error:?}").contains("non-finite observation"));
         Ok(())
     }
 
@@ -216,18 +260,17 @@ mod tests {
         let connection = duckdb::Connection::open_in_memory()?;
         for sql in [
             "SELECT 1",
-            "SELECT 'bad',1::BIGINT,1.0::DOUBLE,1::BIGINT,1::BIGINT",
-            "SELECT 1::BIGINT,1::BIGINT,NULL::DOUBLE,1::BIGINT,1::BIGINT",
-            "SELECT NULL::BIGINT,NULL::BIGINT,1.0::DOUBLE,1::BIGINT,1::BIGINT",
-            "SELECT 1::BIGINT,1::BIGINT,1.0::DOUBLE,1::BIGINT,1::BIGINT,2::UBIGINT,2::UBIGINT",
+            "SELECT 'bad',1::BIGINT,1.0::DOUBLE,1::BIGINT",
+            "SELECT 1::BIGINT,1::BIGINT,NULL::DOUBLE,1::BIGINT",
+            "SELECT NULL::BIGINT,NULL::BIGINT,1.0::DOUBLE,1::BIGINT",
+            "SELECT 1::BIGINT,1::BIGINT,1.0::DOUBLE,1::BIGINT,2::UBIGINT,2::UBIGINT",
         ] {
-            assert!(select(&mut connection.prepare(sql)?, &[], 4).is_err());
+            assert!(select(&mut connection.prepare(sql)?, [], 4).is_err());
         }
         let empty = select(
-            &mut connection.prepare(
-                "SELECT 1::BIGINT,1::BIGINT,1.0::DOUBLE,1::BIGINT,1::BIGINT WHERE false",
-            )?,
-            &[],
+            &mut connection
+                .prepare("SELECT 1::BIGINT,1::BIGINT,1.0::DOUBLE,1::BIGINT WHERE false")?,
+            [],
             4,
         )?;
         assert_eq!(empty.source_count, 0);

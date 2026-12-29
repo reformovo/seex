@@ -16,7 +16,7 @@
 //! ```
 //!
 //! ```compile_fail
-//! use seex::engine::query::NativeQueryStore;
+//! use seex::engine::client::NativeClient;
 //! ```
 
 #![forbid(unsafe_code)]
@@ -29,10 +29,6 @@ mod model;
 mod reader;
 mod storage;
 
-#[cfg(test)]
-mod benchmark_datasets;
-#[cfg(test)]
-mod ducklake_test_support;
 #[cfg(test)]
 mod native_engine_behavior;
 #[cfg(test)]

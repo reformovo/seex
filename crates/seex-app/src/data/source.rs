@@ -41,7 +41,6 @@ impl SourcePreflight {
 
 /// Read session for one existing local native Seex store.
 pub struct ReadSession {
-    root_path: PathBuf,
     reader: Reader,
 }
 
@@ -53,17 +52,8 @@ impl ReadSession {
     /// Returns a configuration error for a remote data path. Other
     /// configuration and storage failures are preserved.
     pub fn open_existing(root_path: &Path) -> Result<Self, SourceError> {
-        let reader = open_local_reader(root_path)?;
         Ok(Self {
-            root_path: root_path.to_owned(),
-            reader,
-        })
-    }
-
-    pub(crate) fn try_clone(&self) -> Result<Self, SourceError> {
-        Ok(Self {
-            root_path: self.root_path.clone(),
-            reader: open_local_reader(&self.root_path)?,
+            reader: open_local_reader(root_path)?,
         })
     }
 
@@ -237,7 +227,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["latency", "loss"]
         );
-        let all_runs = session.try_clone()?.discover(&DiscoveryRequest {
+        let all_runs = session.discover(&DiscoveryRequest {
             project_allowlist: Some(vec![ProjectId::from_string("project-1")]),
             ..DiscoveryRequest::default()
         })?;

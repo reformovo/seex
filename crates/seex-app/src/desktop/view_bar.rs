@@ -524,7 +524,7 @@ impl ViewerApp {
             workspace.track_charts.clear();
             workspace.track_hovers.clear();
             workspace.metric_scroll = ListState::new(panel_count, ListAlignment::Top, px(480.));
-            *workspace.track_viewport.borrow_mut() = TrackViewport::default();
+            workspace.track_viewport = TrackViewport::default();
             workspace.drag = None;
             workspace.detail_refresh_token = workspace.detail_refresh_token.saturating_add(1);
             workspace.detail_refresh_pending = false;

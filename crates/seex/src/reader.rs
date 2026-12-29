@@ -1,29 +1,16 @@
 //! Public read-query contracts.
 
-#[cfg(test)]
-use std::cell::Cell;
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::config::CatalogBackend;
-use crate::engine::query::NativeQueryStore;
 use crate::error::{Error, Result as SdkResult};
-use crate::model::comparison::{
-    EvidenceCompleteness, EvidenceReason, ObjectiveEvidence, ObjectiveMetric,
-};
-use crate::model::metric::{
-    MetricAggregate, MetricKey, MetricPoint, MetricQuery as StorageMetricQuery, ReductionPolicy,
-    Step,
-};
+use crate::model::comparison::{EvidenceCompleteness, EvidenceReason, ObjectiveEvidence};
+use crate::model::metric::{MetricAggregate, MetricKey, MetricPoint, Step};
 use crate::model::run::{Run, RunId, RunStatus};
 use crate::model::types::{Project, ProjectId};
-use crate::storage::bootstrap::{
-    NativeReadDatabase, NativeStorageConfig, open_existing_native_connection_with_config,
-    open_shared_existing_local_connection_with_config,
-};
-use crate::storage::config::resolve_init_config;
+use crate::storage::bootstrap::{NativeStorageConfig, open_existing_native_connection_with_config};
+use crate::storage::config::resolve_storage_config;
 use crate::storage::{ProjectConnection, ProjectMetricReader, StorageError};
 
 /// Builder for opening one existing native store read-only.
@@ -38,7 +25,6 @@ pub struct ReaderBuilder {
 pub const MAX_CHART_POINTS: usize = 1_024;
 /// Maximum number of Runs returned by one discovery request.
 pub const MAX_RUN_PAGE_SIZE: usize = 100;
-const MAX_RUN_METADATA_CACHE: usize = 4_096;
 
 /// Cloneable cancellation capability for one Reader connection.
 #[doc(hidden)]
@@ -161,63 +147,32 @@ impl ReaderBuilder {
     /// Returns [`Error::Configuration`] for invalid effective configuration or
     /// [`Error::Storage`] when the existing native store cannot be opened.
     pub fn open(self) -> SdkResult<Reader> {
-        self.open_impl(false)
-    }
-
-    /// Opens the configured native store only when its data path is local.
-    #[doc(hidden)]
-    pub fn open_local(self) -> SdkResult<Reader> {
-        self.open_impl(true)
-    }
-
-    fn open_impl(self, local_only: bool) -> SdkResult<Reader> {
-        let root_path = self.root_path;
-        let resolved = resolve_init_config(
-            &root_path,
-            self.data_path,
+        let config = resolve_storage_config(
+            &self.root_path,
             self.catalog_backend.map(CatalogBackend::as_name),
             self.catalog_path,
-            1,
+            self.data_path,
         )
         .map_err(|_| Error::Configuration)?;
-        let config = NativeStorageConfig::with_backend(
-            resolved.catalog_backend,
-            &root_path,
-            resolved.catalog_path,
-            resolved.data_path,
-        );
-        let retry_config = config.clone();
-        let (connection, native_database) = if local_only {
-            let (connection, database) = open_shared_existing_local_connection_with_config(config)
-                .map_err(public_storage_error)?;
-            (connection, Some(database))
-        } else {
-            (
-                open_existing_native_connection_with_config(config)
-                    .map_err(public_storage_error)?,
-                None,
-            )
-        };
+        let connection = open_existing_native_connection_with_config(config.clone())
+            .map_err(public_storage_error)?;
         Ok(Reader {
-            connection: Some(ProjectConnection::new(connection)),
-            _native_database: native_database,
-            retry_config,
-            run_metadata: RefCell::new(HashMap::new()),
+            connection: ProjectConnection::new(connection),
+            retry_config: config,
         })
+    }
+
+    /// All native stores are local. Retained for existing desktop clients.
+    #[doc(hidden)]
+    pub fn open_local(self) -> SdkResult<Reader> {
+        self.open()
     }
 }
 
 /// Read-only discovery and metric-query entry point.
 pub struct Reader {
-    connection: Option<ProjectConnection>,
-    _native_database: Option<NativeReadDatabase>,
+    connection: ProjectConnection,
     retry_config: NativeStorageConfig,
-    run_metadata: RefCell<HashMap<RunId, RunMetadata>>,
-}
-
-#[derive(Clone)]
-struct RunMetadata {
-    status: RunStatus,
 }
 
 impl Reader {
@@ -261,7 +216,7 @@ impl Reader {
         let Some(probe) = probe else {
             return Ok(());
         };
-        let connection = self.native()?;
+        let connection = &self.connection;
         connection
             .execute_batch("CREATE SEQUENCE memory.main.seex_worker_probe;")
             .map_err(|_| Error::Storage)?;
@@ -303,18 +258,14 @@ impl Reader {
         ReaderBuilder::new(root_path.as_ref().to_owned())
     }
 
-    fn native(&self) -> SdkResult<&ProjectConnection> {
-        self.connection.as_ref().ok_or(Error::UnsupportedQuery)
-    }
-
     /// Lists Projects in stable catalog order.
     pub fn projects(&self) -> SdkResult<Vec<Project>> {
-        self.native()?.list_projects().map_err(|_| Error::Storage)
+        self.connection.list_projects().map_err(|_| Error::Storage)
     }
 
     /// Gets one Project when it exists.
     pub fn project(&self, project_id: &ProjectId) -> SdkResult<Option<Project>> {
-        self.native()?
+        self.connection
             .get_project(project_id)
             .map_err(|_| Error::Storage)
     }
@@ -337,17 +288,14 @@ impl Reader {
         {
             return Err(Error::UnsupportedQuery);
         }
-        let runs = self
-            .native()?
+        self.connection
             .list_runs_page(project_id, after, limit)
-            .map_err(|_| Error::Storage)?;
-        self.remember_runs(&runs);
-        Ok(runs)
+            .map_err(|_| Error::Storage)
     }
 
     /// Finds a metric key in the indexed global dictionary.
     pub fn metric_key_exists(&self, metric_key: &MetricKey) -> SdkResult<bool> {
-        self.native()?
+        self.connection
             .metric_key_exists(metric_key)
             .map_err(|_| Error::Storage)
     }
@@ -362,7 +310,7 @@ impl Reader {
         if limit == 0 || limit > MAX_RUN_PAGE_SIZE {
             return Err(Error::UnsupportedQuery);
         }
-        self.native()?
+        self.connection
             .metric_keys_page(prefix, after, limit)
             .map_err(|_| Error::Storage)
     }
@@ -377,14 +325,14 @@ impl Reader {
         if limit == 0 || limit > MAX_RUN_PAGE_SIZE {
             return Err(Error::UnsupportedQuery);
         }
-        self.native()?
+        self.connection
             .series_keys_page(&run.run_id, after, limit)
             .map_err(|_| Error::Storage)
     }
 
     /// Gets one Run only when it belongs to the requested Project.
     pub fn run(&self, project_id: &ProjectId, run_id: &RunId) -> SdkResult<Option<Run>> {
-        let run = match self.native()?.get_run(run_id) {
+        let run = match self.connection.get_run(run_id) {
             Ok(run) => run,
             Err(StorageError::RunNotFound { .. }) => return Ok(None),
             Err(_) => return Err(Error::Storage),
@@ -392,28 +340,24 @@ impl Reader {
         if &run.project_id != project_id {
             return Ok(None);
         }
-        self.remember_runs(std::slice::from_ref(&run));
         Ok(Some(run))
     }
 
     /// Loads Desktop-selected Runs in request order.
     #[doc(hidden)]
     pub fn runs_for_desktop(&self, run_ids: &[RunId]) -> SdkResult<Vec<Run>> {
-        let runs = self
-            .native()?
+        self.connection
             .get_runs(run_ids)
-            .map_err(|_| Error::Storage)?;
-        self.remember_runs(&runs);
-        Ok(runs)
+            .map_err(|_| Error::Storage)
     }
 
     /// Lists persisted Metric summaries for one Run.
     pub fn metrics(&self, run: &Run) -> SdkResult<Vec<MetricAggregate>> {
-        self.remember_runs(std::slice::from_ref(run));
-        let result = ProjectMetricReader::new(self.native()?).list_metrics(&run.run_id, run.status);
+        let result =
+            ProjectMetricReader::new(&self.connection).list_metrics(&run.run_id, run.status);
         match result {
             Ok(metrics) => Ok(metrics),
-            Err(_) => ProjectMetricReader::new(self.fresh_query_reader()?.native()?)
+            Err(_) => ProjectMetricReader::new(&self.fresh_query_reader()?.connection)
                 .list_metrics(&run.run_id, run.status)
                 .map_err(|_| Error::Storage),
         }
@@ -425,9 +369,8 @@ impl Reader {
         run: &Run,
         metric_key: &MetricKey,
     ) -> SdkResult<Option<MetricAggregate>> {
-        self.remember_runs(std::slice::from_ref(run));
         let query = |reader: &Reader| {
-            ProjectMetricReader::new(reader.native()?)
+            ProjectMetricReader::new(&reader.connection)
                 .query_metric_summaries(std::slice::from_ref(&run.run_id), metric_key)
                 .map_err(|_| Error::Storage)
         };
@@ -444,16 +387,18 @@ impl Reader {
         metric_key: &MetricKey,
         query: &MetricQuery,
     ) -> SdkResult<MetricSeries> {
-        self.query_metric_impl(run_id, metric_key, query)
+        self.with_fresh_query_reader(|reader| {
+            reader
+                .query_metric_once(run_id, metric_key, query, &mut |_| {})
+                .map(Some)
+        })?
+        .ok_or(Error::Storage)
     }
 
     /// Returns cancellation capability for this Reader's native connection.
     #[doc(hidden)]
     pub fn interrupt_handle(&self) -> Option<ReaderInterrupt> {
-        self.connection
-            .as_ref()
-            .map(ProjectConnection::interrupt_handle)
-            .map(ReaderInterrupt)
+        Some(ReaderInterrupt(self.connection.interrupt_handle()))
     }
 
     /// Loads Run summaries and objective evidence for one Desktop inspector.
@@ -467,41 +412,33 @@ impl Reader {
         if is_superseded() {
             return Ok(None);
         }
-        let connection = self.native()?;
+        let connection = &self.connection;
         let runs = connection.get_runs(run_ids).map_err(public_storage_error)?;
         if is_superseded() {
             return Ok(None);
         }
-        let store = NativeQueryStore::new(connection);
-        let mut summaries = store
+        // Both queries follow request order. Summaries omit Runs without this metric.
+        let mut summaries = ProjectMetricReader::new(connection)
             .query_metric_summaries(run_ids, metric_key)
-            .map_err(Error::from)?
+            .map_err(public_storage_error)?
             .into_iter()
-            .map(|summary| (summary.run_id.clone(), summary))
-            .collect::<HashMap<_, _>>();
+            .peekable();
         if is_superseded() {
             return Ok(None);
         }
-        let objective = ObjectiveMetric {
-            metric_key: metric_key.clone(),
-            direction: crate::model::comparison::ObjectiveDirection::Minimize,
-        };
-        let evidence = store
-            .objective_evidence_for_runs(&runs, &objective)
-            .map_err(Error::from)?;
-        if is_superseded() {
-            return Ok(None);
-        }
-        Ok(Some(
-            runs.into_iter()
-                .zip(evidence)
-                .map(|(run, evidence)| DesktopMetricEvidence {
-                    summary: summaries.remove(&run.run_id),
+        let rows = runs
+            .into_iter()
+            .map(|run| {
+                let summary = summaries.next_if(|item| item.run_id == run.run_id);
+                let evidence = objective_evidence(&run.run_id, run.status, summary.as_ref());
+                DesktopMetricEvidence {
                     run,
+                    summary,
                     evidence,
-                })
-                .collect(),
-        ))
+                }
+            })
+            .collect();
+        Ok((!is_superseded()).then_some(rows))
     }
 
     /// Desktop curve query returning only observations inside the requested range.
@@ -520,7 +457,7 @@ impl Reader {
         metric_key: &MetricKey,
         query: &MetricQuery,
     ) -> SdkResult<MetricSeries> {
-        self.query_metric_impl(run_id, metric_key, query)
+        self.query_metric(run_id, metric_key, query)
     }
 
     /// Request-scoped connection; Storage failures discard and retry the full panel once.
@@ -563,54 +500,32 @@ impl Reader {
         if is_superseded() {
             return Ok(None);
         }
-        let trace = std::cell::RefCell::new(trace);
-        let cancelled = std::cell::RefCell::new(is_superseded);
         self.with_fresh_query_reader_checked(
-            &mut || !(cancelled.borrow_mut())(),
+            is_superseded,
             register,
-            &mut |phase| (trace.borrow_mut())(phase),
-            |reader| {
+            trace,
+            |reader, cancelled, trace| {
                 let mut results = Vec::with_capacity(run_ids.len());
                 for run_id in run_ids {
-                    if (cancelled.borrow_mut())() {
+                    if cancelled() {
                         return Ok(None);
                     }
-                    (trace.borrow_mut())("curve_start");
-                    let result =
-                        reader.query_metric_once_traced(run_id, metric_key, query, &mut |phase| {
-                            (trace.borrow_mut())(phase);
-                        });
-                    (trace.borrow_mut())(if result.is_ok() {
+                    trace("curve_start");
+                    let result = reader.query_metric_once(run_id, metric_key, query, trace);
+                    trace(if result.is_ok() {
                         "curve_finish"
                     } else {
                         "curve_error"
                     });
-                    // An interrupt maps to Storage too; cancellation must not retry SQL.
-                    if (cancelled.borrow_mut())() {
+                    // An interrupt maps to Storage too. Never retry a cancelled request.
+                    if cancelled() {
                         return Ok(None);
                     }
                     results.push(result?);
                 }
-                if (cancelled.borrow_mut())() {
-                    return Ok(None);
-                }
-                Ok(Some(results))
+                Ok((!cancelled()).then_some(results))
             },
         )
-    }
-
-    fn query_metric_impl(
-        &self,
-        run_id: &RunId,
-        metric_key: &MetricKey,
-        query: &MetricQuery,
-    ) -> SdkResult<MetricSeries> {
-        self.with_fresh_query_reader(|reader| {
-            reader
-                .query_metric_once(run_id, metric_key, query)
-                .map(Some)
-        })?
-        .ok_or(Error::Storage)
     }
 
     fn with_fresh_query_reader<T>(
@@ -624,20 +539,26 @@ impl Reader {
         &self,
         register: &mut dyn FnMut(ReaderInterrupt) -> bool,
         trace: &mut dyn FnMut(&'static str),
-        operation: impl FnMut(&Self) -> SdkResult<Option<T>>,
+        mut operation: impl FnMut(&Self) -> SdkResult<Option<T>>,
     ) -> SdkResult<Option<T>> {
-        self.with_fresh_query_reader_checked(&mut || true, register, trace, operation)
+        self.with_fresh_query_reader_checked(&mut || false, register, trace, |reader, _, _| {
+            operation(reader)
+        })
     }
 
     fn with_fresh_query_reader_checked<T>(
         &self,
-        before_open: &mut dyn FnMut() -> bool,
+        cancelled: &mut dyn FnMut() -> bool,
         register: &mut dyn FnMut(ReaderInterrupt) -> bool,
         trace: &mut dyn FnMut(&'static str),
-        mut operation: impl FnMut(&Self) -> SdkResult<Option<T>>,
+        mut operation: impl FnMut(
+            &Self,
+            &mut dyn FnMut() -> bool,
+            &mut dyn FnMut(&'static str),
+        ) -> SdkResult<Option<T>>,
     ) -> SdkResult<Option<T>> {
         for attempt in 0..2 {
-            if !before_open() {
+            if cancelled() {
                 trace("fresh_open_skipped");
                 return Ok(None);
             }
@@ -647,14 +568,13 @@ impl Reader {
                 result => result?,
             };
             trace("fresh_open_finish");
-            if !register(reader.interrupt_handle().ok_or(Error::Storage)?) {
+            if !register(ReaderInterrupt(reader.connection.interrupt_handle())) {
                 trace("fresh_register_rejected");
                 return Ok(None);
             }
             trace("query_start");
-            match operation(&reader) {
+            match operation(&reader, cancelled, trace) {
                 Err(Error::Storage) if attempt == 0 => continue,
-                Ok(Some(value)) => return Ok(Some(value)),
                 result => return result,
             }
         }
@@ -662,28 +582,15 @@ impl Reader {
     }
 
     fn fresh_query_reader(&self) -> SdkResult<Self> {
-        let started = std::time::Instant::now();
         let connection = open_existing_native_connection_with_config(self.retry_config.clone())
             .map_err(public_storage_error)?;
-        crate::storage::bootstrap::record_write_timing("reader_connection_open", started.elapsed());
         Ok(Self {
-            connection: Some(ProjectConnection::new(connection)),
-            _native_database: None,
+            connection: ProjectConnection::new(connection),
             retry_config: self.retry_config.clone(),
-            run_metadata: RefCell::new(HashMap::new()),
         })
     }
 
     fn query_metric_once(
-        &self,
-        run_id: &RunId,
-        metric_key: &MetricKey,
-        query: &MetricQuery,
-    ) -> SdkResult<MetricSeries> {
-        self.query_metric_once_traced(run_id, metric_key, query, &mut |_| {})
-    }
-
-    fn query_metric_once_traced(
         &self,
         run_id: &RunId,
         metric_key: &MetricKey,
@@ -693,19 +600,11 @@ impl Reader {
         #[cfg(feature = "test-query-probe")]
         self.execute_armed_probe(run_id, metric_key)?;
         trace("metadata_start");
-        let metadata = self.metadata(run_id)?;
+        let run = self
+            .connection
+            .get_run(run_id)
+            .map_err(|_| Error::Storage)?;
         trace("metadata_finish");
-        self.query_step_metric(run_id, metric_key, query, &metadata, trace)
-    }
-
-    fn query_step_metric(
-        &self,
-        run_id: &RunId,
-        metric_key: &MetricKey,
-        query: &MetricQuery,
-        metadata: &RunMetadata,
-        trace: &mut dyn FnMut(&'static str),
-    ) -> SdkResult<MetricSeries> {
         let (start, end) = match query.range() {
             MetricRange::All(MetricAxis::Step) => (None, None),
             MetricRange::Steps { start, end } => (Some(*start), Some(*end)),
@@ -713,24 +612,13 @@ impl Reader {
             MetricRange::StepsUntil { end } => (None, Some(*end)),
             _ => return Err(Error::UnsupportedQuery),
         };
-        let reduction = ReductionPolicy::screen_budget(
-            u32::try_from(query.max_points()).unwrap_or(u32::MAX),
-            1,
-        )
-        .map_err(|_| Error::UnsupportedQuery)?;
-        let storage_query =
-            StorageMetricQuery::new(run_id.clone(), metric_key.clone(), start, end, reduction)
-                .map_err(|_| Error::UnsupportedQuery)?;
-        let connection = self.connection.as_ref().ok_or(Error::Storage)?;
-        let started = std::time::Instant::now();
         trace("storage_start");
-        let result = ProjectMetricReader::new(connection)
-            .query_metric(&storage_query)
+        let result = ProjectMetricReader::new(&self.connection)
+            .query_metric(run_id, metric_key, start, end, query.max_points())
             .map_err(public_storage_error)?;
-        crate::storage::bootstrap::record_write_timing("reader_points_query", started.elapsed());
         trace("storage_finish");
         trace("points_start");
-        let mut samples = result
+        let samples = result
             .points
             .into_iter()
             .map(|point| MetricSample {
@@ -738,8 +626,7 @@ impl Reader {
                 point,
             })
             .collect::<Vec<_>>();
-        samples = enforce_point_bound(samples, query.max_points());
-        let (completeness, reasons) = qualify_series(metadata.status);
+        let (completeness, reasons) = qualify_series(run.status);
         MetricSeries::from_samples(
             MetricAxis::Step,
             samples,
@@ -749,45 +636,6 @@ impl Reader {
         )
         .map_err(|_| Error::Storage)
         .inspect(|_| trace("points_finish"))
-    }
-
-    fn metadata(&self, run_id: &RunId) -> SdkResult<RunMetadata> {
-        if let Some(metadata) = self.run_metadata.borrow().get(run_id).cloned() {
-            return Ok(metadata);
-        }
-        let metadata = match &self.connection {
-            Some(connection) => {
-                let run = connection.get_run(run_id).map_err(|_| Error::Storage)?;
-                RunMetadata::from(&run)
-            }
-            None => return Err(Error::Storage),
-        };
-        let mut cached = self.run_metadata.borrow_mut();
-        if cached.len() >= MAX_RUN_METADATA_CACHE {
-            cached.clear();
-        }
-        cached.insert(run_id.clone(), metadata.clone());
-        Ok(metadata)
-    }
-
-    fn remember_runs(&self, runs: &[Run]) {
-        let runs = runs
-            .get(runs.len().saturating_sub(MAX_RUN_METADATA_CACHE)..)
-            .unwrap_or(runs);
-        let mut cached = self.run_metadata.borrow_mut();
-        if cached.len().saturating_add(runs.len()) > MAX_RUN_METADATA_CACHE {
-            cached.clear();
-        }
-        cached.extend(
-            runs.iter()
-                .map(|run| (run.run_id.clone(), RunMetadata::from(run))),
-        );
-    }
-}
-
-impl From<&Run> for RunMetadata {
-    fn from(run: &Run) -> Self {
-        Self { status: run.status }
     }
 }
 
@@ -799,14 +647,31 @@ fn public_storage_error(error: StorageError) -> Error {
     }
 }
 
-fn enforce_point_bound<T: Clone>(samples: Vec<T>, max_points: usize) -> Vec<T> {
-    if samples.len() <= max_points {
-        return samples;
+fn objective_evidence(
+    run_id: &RunId,
+    run_status: RunStatus,
+    summary: Option<&MetricAggregate>,
+) -> ObjectiveEvidence {
+    let (mut completeness, mut reasons) = qualify_series(run_status);
+    match summary {
+        None => {
+            completeness = EvidenceCompleteness::Unavailable;
+            reasons.insert(0, EvidenceReason::MissingMetric);
+        }
+        Some(aggregate) if !aggregate.last_value_f64.is_finite() => {
+            completeness = EvidenceCompleteness::Invalid;
+            reasons.insert(0, EvidenceReason::NonFiniteValue);
+        }
+        Some(_) => {}
     }
-    let last = samples.len() - 1;
-    (0..max_points)
-        .map(|index| samples[index * last / (max_points - 1)].clone())
-        .collect()
+    ObjectiveEvidence {
+        run_id: run_id.clone(),
+        run_status,
+        last_step: summary.map(|s| s.last_step),
+        last_value_f64: summary.map(|s| s.last_value_f64),
+        completeness,
+        reasons,
+    }
 }
 
 fn qualify_series(run_status: RunStatus) -> (EvidenceCompleteness, Vec<EvidenceReason>) {
@@ -1117,16 +982,38 @@ impl std::error::Error for MetricSeriesError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn objective_evidence_retains_invalid_value_and_failed_reason() {
+        let run_id = RunId::from_string("run-1");
+        let evidence = objective_evidence(
+            &run_id,
+            RunStatus::Failed,
+            Some(&MetricAggregate {
+                run_id: run_id.clone(),
+                metric_key: MetricKey::from_string("loss"),
+                effective_count: 1,
+                last_step: Step::new(4),
+                last_value_f64: f64::NAN,
+                min_value_f64: f64::NAN,
+                max_value_f64: f64::NAN,
+            }),
+        );
+
+        assert_eq!(
+            (evidence.completeness, evidence.reasons),
+            (
+                EvidenceCompleteness::Invalid,
+                vec![EvidenceReason::NonFiniteValue, EvidenceReason::RunFailed]
+            )
+        );
+    }
 
     #[test]
     fn run_pages_reject_unbounded_limits() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config = NativeStorageConfig::with_backend(
-            crate::storage::bootstrap::CatalogBackend::Sqlite,
-            root.path(),
-            None,
-            None,
-        );
+        let config = NativeStorageConfig::new(root.path(), None, None);
         drop(crate::storage::bootstrap::open_native_connection_with_config(config)?);
         let reader = Reader::builder(root.path())
             .catalog_backend(CatalogBackend::Sqlite)
@@ -1140,6 +1027,27 @@ mod tests {
             reader.runs_page(&project, None, MAX_RUN_PAGE_SIZE + 1),
             Err(Error::UnsupportedQuery)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_local_reader_revalidates_the_store_while_another_reader_is_live()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempfile::tempdir()?;
+        crate::Client::builder(root.path()).open()?.shutdown()?;
+        let first = Reader::builder(root.path()).open_local()?;
+        let config = NativeStorageConfig::new(root.path(), None, None);
+        let writer = crate::storage::bootstrap::open_native_connection_with_config(config)?;
+        writer.execute(
+            "UPDATE seex_storage_metadata SET value = 4 WHERE key = 'format_version'",
+            [],
+        )?;
+        drop(writer);
+        assert!(matches!(
+            Reader::builder(root.path()).open_local(),
+            Err(Error::Storage)
+        ));
+        drop(first);
         Ok(())
     }
 
@@ -1162,7 +1070,7 @@ mod tests {
                 registered_tx.send(handle).unwrap();
                 true
             }, &mut |_| {}, |fresh: &Reader| {
-                let connection = fresh.native()?;
+                let connection = &fresh.connection;
                 connection.execute_batch("CREATE SEQUENCE memory.main.seex_interrupt_progress;")
                     .map_err(|_| Error::Storage)?;
                 observer_tx.send(connection.try_clone().unwrap()).unwrap();
@@ -1217,7 +1125,7 @@ mod tests {
             |fresh: &Reader| {
                 handle.interrupt();
                 let value: i32 = fresh
-                    .native()?
+                    .connection
                     .query_row("SELECT 9", [], |row| row.get(0))
                     .map_err(|_| Error::Storage)?;
                 Ok(Some(value))
@@ -1239,10 +1147,10 @@ mod tests {
         let mut phases = Vec::new();
         let cancelled = Cell::new(false);
         let value = reader.with_fresh_query_reader_checked::<()>(
-            &mut || !cancelled.get(),
+            &mut || cancelled.get(),
             &mut |_| true,
             &mut |p| phases.push(p),
-            |_| {
+            |_, _, _| {
                 cancelled.set(true);
                 Err(Error::Storage)
             },
@@ -1259,10 +1167,10 @@ mod tests {
         );
         phases.clear();
         let value = reader.with_fresh_query_reader_checked::<()>(
-            &mut || false,
+            &mut || true,
             &mut |_| panic!("must not register"),
             &mut |p| phases.push(p),
-            |_| panic!("must not execute"),
+            |_, _, _| panic!("must not execute"),
         )?;
         assert_eq!(value, None);
         assert_eq!(phases, ["fresh_open_skipped"]);
@@ -1323,7 +1231,7 @@ mod tests {
                     return Err(Error::Storage);
                 }
                 let value = fresh
-                    .native()?
+                    .connection
                     .query_row("SELECT 7", [], |row| row.get::<_, i32>(0))
                     .map_err(|_| Error::Storage)?;
                 Ok(Some(value))
@@ -1422,7 +1330,12 @@ mod tests {
                     if attempts == 1 && id == "b" {
                         return Err(Error::Storage);
                     }
-                    output.push(fresh.query_metric_once(&RunId::from_string(id), &key, &query)?);
+                    output.push(fresh.query_metric_once(
+                        &RunId::from_string(id),
+                        &key,
+                        &query,
+                        &mut |_| {},
+                    )?);
                 }
                 Ok(Some(output))
             })?
@@ -1451,32 +1364,22 @@ mod tests {
     }
 
     #[test]
-    fn run_metadata_cache_does_not_grow_with_pages() -> Result<(), Box<dyn std::error::Error>> {
+    fn curve_status_reflects_finish_after_discovery() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config = NativeStorageConfig::with_backend(
-            crate::storage::bootstrap::CatalogBackend::Sqlite,
-            root.path(),
-            None,
-            None,
-        );
-        drop(crate::storage::bootstrap::open_native_connection_with_config(config)?);
-        let reader = Reader::builder(root.path())
-            .catalog_backend(CatalogBackend::Sqlite)
-            .open()?;
-        let now = chrono::Utc::now();
-        let runs = (0..MAX_RUN_METADATA_CACHE + 100)
-            .map(|index| Run {
-                run_id: RunId::from_string(format!("run-{index}")),
-                project_id: ProjectId::from_string("project"),
-                name: String::new(),
-                status: RunStatus::Running,
-                created_at: now,
-                started_at: now,
-                finished_at: None,
-            })
-            .collect::<Vec<_>>();
-        reader.remember_runs(&runs);
-        assert_eq!(reader.run_metadata.borrow().len(), MAX_RUN_METADATA_CACHE);
+        let client = crate::Client::builder(root.path()).open()?;
+        let run = client.start_run(crate::RunOptions::new("training").id("run"))?;
+        let reader = Reader::builder(root.path()).open()?;
+        let runs = reader.runs_for_desktop(std::slice::from_ref(run.run_id()))?;
+        assert_eq!(runs[0].status, RunStatus::Running);
+        let query = MetricQuery::new(MetricRange::All(MetricAxis::Step), 8)?;
+        let read = || reader.query_metric(run.run_id(), &MetricKey::from_string("loss"), &query);
+        assert_eq!(read()?.reasons(), &[EvidenceReason::RunRunning]);
+        run.log([("loss", 0.25)])?;
+        run.finish()?;
+        let series = read()?;
+        assert_eq!(series.completeness(), EvidenceCompleteness::Complete);
+        assert_eq!(series.source_count(), 1);
+        client.shutdown()?;
         Ok(())
     }
 
@@ -1592,13 +1495,11 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::model::run::RunId;
         use crate::storage::MetricWrite;
-        use crate::storage::bootstrap::{
-            CatalogBackend, NativeStorageConfig, open_native_connection_with_config,
-        };
+        use crate::storage::bootstrap::{NativeStorageConfig, open_native_connection_with_config};
 
         let root = tempfile::tempdir()?;
         let connection = ProjectConnection::new(open_native_connection_with_config(
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None),
+            NativeStorageConfig::new(root.path(), None, None),
         )?);
         let project_id = ProjectId::from_string("project-1");
         let created_at = crate::storage::time::current_timestamp("created_at")?;

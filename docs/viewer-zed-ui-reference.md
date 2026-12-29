@@ -1,24 +1,14 @@
 # Viewer Zed UI Reference
 
-## Reference Pin
+## Reference
 
-Seex's analysis workbench uses
-[Zed](https://github.com/zed-industries/zed) as its direct visual,
-interaction, and component-implementation reference.
-
-- Repository: `zed-industries/zed`
-- Commit: [`40dc154a7cc28270d2319873b0881ef053dc22b9`](https://github.com/zed-industries/zed/commit/40dc154a7cc28270d2319873b0881ef053dc22b9)
-- Recorded: 2026-07-23
-- Scope: application chrome, tabs, project tree, controls, popovers, tooltips,
-  theme roles, spacing, typography, focus, and interaction states
-
-Implementation and visual review use this commit, never a moving upstream
-`main`. Updating the pin is a deliberate documentation change with its own
-review and validation.
+Zed informed the Seex Viewer's application chrome, tabs, project tree, controls,
+and interaction states. These sources were recorded on 2026-07-23. [Zed commit
+40dc154a7cc28270d2319873b0881ef053dc22b9](https://github.com/zed-industries/zed/commit/40dc154a7cc28270d2319873b0881ef053dc22b9).
 
 ## Upstream Sources
 
-| Concern | Zed source at the pinned commit | Seex use |
+| Concern | Zed source at the reference commit | Seex use |
 | --- | --- | --- |
 | Theme roles | `crates/theme/src/styles.rs`, `crates/theme/src/styles/` | Semantic color roles and appearance hierarchy |
 | UI density | `crates/theme/src/ui_density.rs` | Compact/default/comfortable spacing model |
@@ -31,69 +21,26 @@ review and validation.
 | Project panel | `crates/project_panel/src/project_panel.rs` | Searchable hierarchical sidebar behavior |
 | Workspace | `crates/workspace/src/pane.rs`, `toolbar.rs`, `workspace.rs` | Tab/toolbar/content composition and focus routing |
 
-Paths name upstream implementation evidence; they are not Cargo dependencies.
-Relevant component structure, tokens, icons, and interaction logic may be
-adapted directly into viewer-owned code compatible with the repository's pinned
-GPUI release.
-
 ## Local Adoption
 
-- `desktop/theme.rs` adapts semantic appearance roles, series palettes, and the
-  pinned default-density geometry.
-- `desktop/components/` adapts tab, tree-row, button, overlay, status, focus,
-  text-input, and resize primitives into viewer-owned GPUI elements.
-- `desktop/assets.rs` embeds the pinned Zed refresh, plus, close, chevron, and
-  ellipsis SVG paths behind the viewer's `AssetSource`.
-- `desktop/chart/{detail,projection,canvas}.rs` keeps projection caches and
-  paint state inside `OverviewChart` and `DetailChart` entities while consuming
-  theme-owned chart, brush, and series colors without a second visual system.
+The Viewer owns its adaptations and uses GPUI 0.2.2.
+[Viewer manifest](../crates/seex-app/Cargo.toml).
 
-The local modules keep stable Seex names and compile against GPUI 0.2.2;
-they do not import Zed's application dependency graph.
+- Semantic appearance roles supply light and dark UI colors, including chart,
+  brush, and series colors. [Viewer theme](../crates/seex-app/src/desktop/theme.rs).
+- Shared controls include popovers, text inputs, and resize handles.
+  [Viewer components](../crates/seex-app/src/desktop/components/).
+- The Viewer embeds Zed SVG paths for icons including refresh, plus, close,
+  chevron, and ellipsis. [Viewer assets](../crates/seex-app/src/desktop/assets.rs).
 
-## Initial Geometry
+## Design Details
 
-The pinned Zed implementation establishes the starting density:
-
-- tab containers are approximately 32 logical pixels high;
-- tree rows are approximately 28 logical pixels high;
-- separators and selected-tab edges are one logical pixel;
-- controls use compact spacing and restrained corner radii;
-- panel hierarchy relies on semantic surfaces and borders, not heavy shadows.
-
-Seex changes these values only when chart readability, platform behavior, or
-accessibility provides concrete evidence. Changes remain token-driven rather
-than feature-level constants.
-
-## Interaction Contract
-
-Every adapted interactive primitive defines these states where applicable:
-
-- inactive and enabled;
-- hovered;
-- pressed or active;
-- selected;
-- keyboard-focused with a visible focus treatment;
-- disabled;
-- pending; and
-- error.
-
-Mouse and keyboard paths invoke the same actions. Tooltips describe icon-only
-controls. Context menus and popovers preserve focus restoration. Project tree
-rows expose disclosure, selection, and hierarchy as separate behavior rather
-than making indentation decorative.
-
-## Update Procedure
-
-1. Resolve the intended Zed commit explicitly.
-2. Review changes in every upstream source listed above between the old and new
-   pins.
-3. Record which Seex tokens or primitives should change and which should
-   remain stable.
-4. Update the pin in this document, the Roadmap, and the workbench design draft.
-5. Run GPUI interaction tests and the visual comparison matrix before accepting
-   the new reference.
-
-The comparison matrix covers light and dark appearance, representative window
-widths, display scale factors, hover/active/focus states, long labels, empty
-states, pending work, and errors.
+- Zed's compact spacing informed the initial geometry of approximately 32
+  logical pixels for tabs and 28 for tree rows, with one-pixel separators and
+  selected-tab edges. Semantic surfaces, subtle selection fills, and borders
+  distinguish panels.
+- Hover, press, selection, and visible keyboard focus distinguish interaction
+  states. Disabled, pending, and error treatments give feedback where applicable.
+- Mouse and keyboard paths invoke the same actions. Tooltips describe icon-only
+  controls, and menus and popovers restore focus when dismissed. Tree rows
+  distinguish disclosure from selection and use indentation to show hierarchy.

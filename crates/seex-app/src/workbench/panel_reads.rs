@@ -54,14 +54,6 @@ pub struct PanelReadTag {
     pub view_id: AnalysisViewId,
     pub panel_id: MetricPanelId,
     pub generation: Generation,
-    pub mode: PanelReadMode,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum PanelReadMode {
-    #[default]
-    Replace,
-    Merge,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -70,14 +62,12 @@ pub enum PanelReadRequest {
         runs: Vec<RunRef>,
         metric_key: MetricKey,
         axis: CurveAxis,
-        logical_width: u32,
     },
     Detail {
         runs: Vec<RunRef>,
         metric_key: MetricKey,
         axis: CurveAxis,
         viewport: AlignmentViewport,
-        logical_width: u32,
     },
     Inspector {
         runs: Vec<RunRef>,
@@ -86,7 +76,7 @@ pub enum PanelReadRequest {
 }
 
 impl PanelReadRequest {
-    const fn kind(&self) -> ReadKind {
+    pub(crate) const fn kind(&self) -> ReadKind {
         match self {
             Self::Overview { .. } => ReadKind::Overview,
             Self::Detail { .. } => ReadKind::Detail,
@@ -114,10 +104,7 @@ impl PanelReadRequest {
     fn for_source(&self, source_id: DataSourceId, runs: Vec<RunRef>) -> ReadRequest {
         match self {
             Self::Overview {
-                metric_key,
-                axis,
-                logical_width,
-                ..
+                metric_key, axis, ..
             } => ReadRequest::Overview(OverviewRequest {
                 selection: CurveSelection {
                     source_id,
@@ -125,13 +112,11 @@ impl PanelReadRequest {
                     metric_key: metric_key.clone(),
                     axis: *axis,
                 },
-                logical_width: *logical_width,
             }),
             Self::Detail {
                 metric_key,
                 axis,
                 viewport,
-                logical_width,
                 ..
             } => ReadRequest::Detail(DetailRequest {
                 selection: CurveSelection {
@@ -141,7 +126,6 @@ impl PanelReadRequest {
                     axis: *axis,
                 },
                 viewport: *viewport,
-                logical_width: *logical_width,
             }),
             Self::Inspector { metric_key, .. } => ReadRequest::Inspector(InspectorRequest {
                 source_id,
@@ -184,27 +168,6 @@ pub struct PanelReadSnapshot {
     pub source_errors: Vec<SourceReadFailure>,
 }
 
-#[cfg(feature = "test-support")]
-impl PanelReadSnapshot {
-    pub fn resource_snapshot(
-        &self,
-        read_kind: ReadKind,
-    ) -> Option<crate::performance::PanelResourceSnapshot> {
-        Some(crate::performance::PanelResourceSnapshot {
-            view_id: self.tag.view_id.as_str().to_owned(),
-            panel_id: self.tag.panel_id.as_str().to_owned(),
-            generation: self.tag.generation.0,
-            read_kind: format!("{read_kind:?}").to_lowercase(),
-            curves: self.curves.as_ref()?.resource_snapshot(),
-            concurrent_reads: 0,
-            peak_concurrent_reads: 0,
-            superseded_reads: 0,
-            stale_reads: 0,
-            stale_retained_snapshots: 0,
-        })
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum PanelReadOutcome {
     AcceptedPending,
@@ -238,8 +201,6 @@ enum SourcePanelSnapshot {
 pub struct PanelReadCoordinator {
     pending: HashMap<PanelReadKey, PendingPanelRead>,
     inflight: HashMap<(Generation, ReadKind), PanelReadKey>,
-    #[cfg(feature = "test-support")]
-    stale_reads: u64,
 }
 
 impl PanelReadCoordinator {
@@ -315,35 +276,16 @@ impl PanelReadCoordinator {
     }
 
     pub fn apply(&mut self, event: ReadEvent) -> PanelReadOutcome {
-        #[cfg(feature = "test-support")]
-        crate::data::worker::trace_read(
-            &event.source_id,
-            event.generation,
-            event.kind,
-            "event_apply",
-        );
         let lookup = (event.generation, event.kind);
         let Some(key) = self.inflight.get(&lookup).cloned() else {
-            #[cfg(feature = "test-support")]
-            {
-                self.stale_reads += 1;
-            }
             return PanelReadOutcome::IgnoredStale;
         };
         let Some(pending) = self.pending.get_mut(&key) else {
-            #[cfg(feature = "test-support")]
-            {
-                self.stale_reads += 1;
-            }
             return PanelReadOutcome::IgnoredStale;
         };
         if !pending.expected.contains(&event.source_id)
             || pending.responses.contains_key(&event.source_id)
         {
-            #[cfg(feature = "test-support")]
-            {
-                self.stale_reads += 1;
-            }
             return PanelReadOutcome::IgnoredStale;
         }
         let response = match event.result {
@@ -425,28 +367,19 @@ impl PanelReadCoordinator {
         }
         cancellations
     }
-
-    #[cfg(feature = "test-support")]
-    pub fn resource_snapshot(&self) -> crate::performance::ReadSchedulingSnapshot {
-        crate::performance::ReadSchedulingSnapshot {
-            stale_reads: self.stale_reads,
-            stale_retained_snapshots: 0,
-            ..crate::performance::ReadSchedulingSnapshot::default()
-        }
-    }
 }
 
 fn merge_panel_read(mut pending: PendingPanelRead) -> PanelReadSnapshot {
     let mut series = HashMap::<RunRef, CurveSeriesSnapshot>::new();
     let mut inspector_runs = HashMap::<RunRef, InspectorRunSnapshot>::new();
-    let mut shape = None;
+    let mut viewport = None;
     let mut has_inspector = false;
     let mut real_range: Option<AlignmentViewport> = None;
     let mut source_errors = Vec::new();
     for source_id in &pending.source_order {
         match pending.responses.remove(source_id) {
             Some(Ok(SourcePanelSnapshot::Curves(snapshot))) => {
-                shape.get_or_insert((snapshot.viewport, snapshot.point_budget));
+                viewport.get_or_insert(snapshot.viewport);
                 real_range = union_range(real_range, snapshot.real_range);
                 series.extend(
                     snapshot
@@ -471,9 +404,8 @@ fn merge_panel_read(mut pending: PendingPanelRead) -> PanelReadSnapshot {
             None => {}
         }
     }
-    let curves = shape.map(|(viewport, point_budget)| CurveSnapshot {
+    let curves = viewport.map(|viewport| CurveSnapshot {
         viewport,
-        point_budget,
         real_range,
         series: pending
             .run_order
@@ -497,7 +429,7 @@ fn merge_panel_read(mut pending: PendingPanelRead) -> PanelReadSnapshot {
     }
 }
 
-fn union_range(
+pub(super) fn union_range(
     current: Option<AlignmentViewport>,
     next: Option<AlignmentViewport>,
 ) -> Option<AlignmentViewport> {
@@ -535,8 +467,8 @@ mod tests {
     use super::{
         AlignmentViewport, AnalysisViewId, CurveAxis, CurveSeriesSnapshot, CurveSnapshot,
         DataSourceId, Generation, MetricKey, MetricPanelId, PanelCoordinationError,
-        PanelReadCoordinator, PanelReadMode, PanelReadOutcome, PanelReadRequest, PanelReadTag,
-        ReadEvent, ReadKind, ReadRequest, ReadSnapshot, RunRef,
+        PanelReadCoordinator, PanelReadOutcome, PanelReadRequest, PanelReadTag, ReadEvent,
+        ReadKind, ReadRequest, ReadSnapshot, RunRef,
     };
 
     fn run_ref(source: &str, run: &str) -> RunRef {
@@ -552,7 +484,6 @@ mod tests {
             view_id: AnalysisViewId::from_string("view"),
             panel_id: MetricPanelId::from_string("panel"),
             generation: Generation(generation),
-            mode: PanelReadMode::Replace,
         }
     }
 
@@ -562,7 +493,6 @@ mod tests {
             metric_key: MetricKey::from_string("loss"),
             axis: CurveAxis::Step,
             viewport: AlignmentViewport::new(0, 10).expect("test viewport should be valid"),
-            logical_width: 1_000,
         }
     }
 
@@ -577,7 +507,6 @@ mod tests {
         .expect("test series should be valid");
         CurveSnapshot {
             viewport: AlignmentViewport::new(0, 10).expect("test viewport should be valid"),
-            point_budget: 2_000,
             real_range: Some(
                 AlignmentViewport::new(1, 2).expect("test real range should be valid"),
             ),
@@ -724,15 +653,8 @@ mod tests {
             coordinator.apply(detail_event(run.source_id.clone(), 2, Ok(snapshot(run)))),
             PanelReadOutcome::IgnoredStale
         );
-        #[cfg(feature = "test-support")]
-        assert_eq!(
-            coordinator.resource_snapshot(),
-            crate::performance::ReadSchedulingSnapshot {
-                stale_reads: 2,
-                stale_retained_snapshots: 0,
-                ..crate::performance::ReadSchedulingSnapshot::default()
-            }
-        );
+        assert!(coordinator.pending.is_empty());
+        assert!(coordinator.inflight.is_empty());
     }
 
     #[test]
@@ -759,9 +681,8 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "test-support")]
     #[test]
-    fn resource_snapshot_keeps_panel_generation_identity() {
+    fn completed_read_keeps_panel_generation_identity() {
         let run = run_ref("source", "run");
         let mut coordinator = PanelReadCoordinator::default();
         coordinator
@@ -773,17 +694,7 @@ mod tests {
             panic!("single-source read should complete");
         };
 
-        let resources = completed
-            .resource_snapshot(ReadKind::Detail)
-            .expect("curve result should expose resources");
-        assert_eq!(
-            (
-                resources.view_id.as_str(),
-                resources.panel_id.as_str(),
-                resources.generation
-            ),
-            ("view", "panel", 7)
-        );
-        assert_eq!(resources.read_kind, "detail");
+        assert_eq!(completed.tag, tag(7));
+        assert!(completed.curves.is_some());
     }
 }

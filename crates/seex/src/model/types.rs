@@ -23,9 +23,7 @@ pub struct Project {
 #[cfg(test)]
 mod tests {
     use super::{Project, ProjectId};
-    use crate::model::metric::{
-        MetricAggregate, MetricKey, MetricPoint, MetricQuery, ReductionPolicy, Step,
-    };
+    use crate::model::metric::{MetricAggregate, MetricKey, MetricPoint, Step};
     use crate::model::run::{Run, RunId, RunStatus};
 
     #[test]
@@ -71,14 +69,6 @@ mod tests {
             min_value_f64: point.value_f64,
             max_value_f64: point.value_f64,
         };
-        let query = MetricQuery::new(
-            run_id,
-            metric_key,
-            Some(Step::new(10)),
-            Some(Step::new(50)),
-            ReductionPolicy::lttb(500).expect("test reduction should be valid"),
-        )
-        .expect("test query should be valid");
 
         // Then
         assert_eq!(project.project_id, project_id);
@@ -90,7 +80,5 @@ mod tests {
         assert_eq!(point.metric_key.as_str(), "train/loss");
         assert_eq!(aggregate.effective_count, 1);
         assert_eq!(aggregate.last_step, Step::new(42));
-        assert_eq!(query.start_step, Some(Step::new(10)));
-        assert_eq!(query.reduction.max_points(), Some(500));
     }
 }

@@ -27,11 +27,11 @@ fn typed_view_commands_own_the_view_lifecycle() {
         .expect("test panel should exist")
         .overview = Some(Arc::new(CurveSnapshot {
         viewport,
-        point_budget: 10,
         real_range: Some(viewport),
         series: Vec::new(),
     }));
 
+    session.publish_snapshot();
     assert_eq!(
         session.apply_command(WorkbenchCommand::CreateView),
         CommandEffect {
@@ -308,11 +308,9 @@ fn top_refresh_requests_every_source_from_an_empty_view(cx: &mut TestAppContext)
 #[derive(Clone)]
 struct PanelCurveState {
     overview: Arc<crate::data::query::CurveSnapshot>,
-    detail: Arc<crate::data::query::CurveSnapshot>,
+    has_detail: bool,
     overview_source_count: u64,
-    detail_source_count: u64,
     overview_revision: u64,
-    detail_revision: u64,
     catalog_run_status: RunStatus,
     run_status: RunStatus,
     completeness: EvidenceCompleteness,
@@ -326,20 +324,17 @@ fn first_panel_curve_state(viewer: &ViewerApp, cx: &App) -> Option<PanelCurveSta
         return None;
     }
     let overview = panel.overview.clone()?;
-    let overview_source_count = overview.series.first()?.source_row_count;
     let curve = overview.series.first()?;
-    let detail_source_count = curve.source_row_count;
+    let overview_source_count = curve.source_row_count;
     let catalog_run_status = snapshot.sources.first()?.catalog.runs.first()?.status;
     let run_status = curve.run.status;
     let completeness = curve.completeness;
     let reasons = curve.reasons.clone();
     Some(PanelCurveState {
-        detail: Arc::clone(&overview),
+        has_detail: panel.detail.is_some() || panel.is_pending(ReadKind::Detail),
         overview,
         overview_source_count,
-        detail_source_count,
         overview_revision: panel.overview_revision,
-        detail_revision: panel.overview_revision,
         catalog_run_status,
         run_status,
         completeness,
@@ -386,7 +381,7 @@ fn finish_loss_run(root_path: &std::path::Path) {
 }
 
 #[gpui::test]
-fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppContext) {
+fn refresh_reloads_sqlite_appends_and_resize_reuses_the_snapshot(cx: &mut TestAppContext) {
     let root = tempfile::tempdir().expect("test directory should be created");
     let config_dir = root.path().join(".seex");
     fs::create_dir_all(&config_dir).expect("test config directory should be created");
@@ -410,22 +405,19 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
         .expect("viewer should remain open");
     wait_for_viewer(window, &cx, |viewer, cx| {
         first_panel_curve_state(viewer, cx)
-            .is_some_and(|state| state.overview_source_count == 2 && state.detail_source_count == 2)
+            .is_some_and(|state| state.overview_source_count == 2 && !state.has_detail)
     });
-    let viewport = AlignmentViewport::new(0, 100).expect("test viewport should be valid");
-    window
-        .update(&mut cx, |viewer, _, cx| {
-            viewer.dispatch_workbench_command(WorkbenchCommand::ClearTimeline, cx);
-            viewer.dispatch_workbench_command(WorkbenchCommand::SetTimelineHome(viewport), cx);
-        })
-        .expect("viewer should remain open");
-    wait_for_viewer(window, &cx, |viewer, cx| {
-        viewer.active_navigation(cx).selected_viewport() == Some(viewport)
-    });
+    let home_end = |viewer: &ViewerApp, cx: &App| {
+        viewer
+            .active_navigation(cx)
+            .brush()
+            .map(|brush| brush.home().end())
+    };
+    assert_eq!(window.read_with(&cx, home_end).unwrap(), Some(25.));
     let initial = window
         .read_with(&cx, first_panel_curve_state)
         .expect("viewer should remain open")
-        .expect("expanded viewport curves should load");
+        .expect("initial curves should load");
 
     append_loss_points(root.path(), &[(50, 0.7)]);
     let refresh = cx
@@ -435,9 +427,8 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
     wait_for_viewer(window, &cx, |viewer, cx| {
         first_panel_curve_state(viewer, cx).is_some_and(|state| {
             state.overview_source_count == 3
-                && state.detail_source_count == 3
+                && !state.has_detail
                 && state.overview_revision > initial.overview_revision
-                && state.detail_revision > initial.detail_revision
         })
     });
     let refreshed = window
@@ -445,17 +436,8 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
         .expect("viewer should remain open");
     let refreshed = refreshed.expect("refreshed curves should load");
     assert!(!Arc::ptr_eq(&initial.overview, &refreshed.overview));
-    assert!(!Arc::ptr_eq(&initial.detail, &refreshed.detail));
+    assert_eq!(window.read_with(&cx, home_end).unwrap(), Some(50.));
 
-    window
-        .update(&mut cx, |viewer, _, cx| {
-            viewer.dispatch_workbench_command(WorkbenchCommand::ClearTimeline, cx);
-            viewer.dispatch_workbench_command(WorkbenchCommand::SetTimelineHome(viewport), cx);
-        })
-        .expect("viewer should remain open");
-    wait_for_viewer(window, &cx, |viewer, cx| {
-        viewer.active_navigation(cx).selected_viewport() == Some(viewport)
-    });
     append_loss_points(root.path(), &[(75, 0.6)]);
     let refresh = cx
         .debug_bounds("refresh-view")
@@ -464,17 +446,13 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
     wait_for_viewer(window, &cx, |viewer, cx| {
         first_panel_curve_state(viewer, cx).is_some_and(|state| state.overview_source_count == 4)
     });
-    wait_for_viewer(window, &cx, |viewer, cx| {
-        first_panel_curve_state(viewer, cx).is_some_and(|state| state.detail_source_count == 4)
-    });
     let resized = window
         .read_with(&cx, first_panel_curve_state)
         .expect("viewer should remain open")
         .expect("resized curves should load");
+    assert_eq!(window.read_with(&cx, home_end).unwrap(), Some(75.));
     assert!(resized.overview_revision > refreshed.overview_revision);
-    assert!(resized.detail_revision > refreshed.detail_revision);
     assert!(!Arc::ptr_eq(&refreshed.overview, &resized.overview));
-    assert!(!Arc::ptr_eq(&refreshed.detail, &resized.detail));
 
     cx.simulate_resize(size(px(1_000.), px(700.)));
     cx.refresh().expect("updated curves should render");
@@ -484,7 +462,8 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
         .expect("viewer should remain open")
         .expect("resized curves should remain loaded");
     assert!(Arc::ptr_eq(&resized.overview, &after_resize.overview));
-    assert!(Arc::ptr_eq(&resized.detail, &after_resize.detail));
+    assert_eq!(resized.overview_revision, after_resize.overview_revision);
+    assert!(!after_resize.has_detail);
 
     finish_loss_run(root.path());
     let refresh = cx
@@ -498,7 +477,6 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
                 && state.completeness == EvidenceCompleteness::Complete
                 && state.reasons.is_empty()
                 && state.overview_revision > resized.overview_revision
-                && state.detail_revision > resized.detail_revision
         })
     });
     let finished = window
@@ -506,7 +484,6 @@ fn refresh_and_resize_replace_snapshots_after_sqlite_appends(cx: &mut TestAppCon
         .expect("viewer should remain open")
         .expect("finished curves should load");
     assert!(!Arc::ptr_eq(&resized.overview, &finished.overview));
-    assert!(!Arc::ptr_eq(&resized.detail, &finished.detail));
 }
 
 #[gpui::test]

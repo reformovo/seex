@@ -1,6 +1,7 @@
 # Autoresearch Control Loop Notes
 
-> Status: exploratory notes, not an accepted architecture decision or roadmap commitment.
+> Historical case study and design ideas. Commands and output examples are
+> not part of the current CLI. See [charts and comparisons](../comparison-semantics.md).
 
 ## Case Study
 
@@ -36,18 +37,18 @@ successfully and still be discarded.
 
 ### Comparison semantics
 
-`metrics compare` exposes per-Run summaries, but the loop still needs to derive
+The old `metrics compare` exposed per-Run summaries, but the loop still had to derive
 the incumbent, objective direction, delta, memory trade-off, and recommended
 decision. Curve comparison is also ambiguous when Runs have different step
 counts. In the case study, changing batch size moved the terminal step from
 roughly 240 to roughly 984 under the same wall-time budget.
 
-Seex 0.1.x comparison uses raw step and elapsed wall time. Cumulative-token
-and normalized-budget axes are intentionally deferred.
+The current Viewer compares by Step. Wall time, cumulative tokens and
+normalized budgets are possible alternative alignments for this case study.
 
-The curve viewer direction in `docs/drafts/gpui-curve-viewer-spike.md` should
-own interactive rendering. Autoresearch support should define comparison and
-alignment semantics that a CLI, SDK consumer, or viewer can share.
+The desktop Viewer should own interactive rendering. Autoresearch support
+should define comparison and alignment semantics that a CLI, SDK consumer, or
+viewer can share. [Archived curve viewer spike](https://github.com/reformovo/seex/blob/v0.1.0-beta.7/docs/drafts/gpui-curve-viewer-spike.md).
 
 ### Rigor and variable budgets
 
@@ -160,31 +161,6 @@ It should identify configured and detected backends, conflicting catalog
 artifacts, schema or release compatibility, sanitized paths, and a concrete
 recovery command. It must remain read-only and never rewrite a store during
 initialization.
-
-## Possible Delivery Phases
-
-1. Add read-only comparison reports, objective-aware ranking, and store
-   diagnostics using the existing Run and metric read surface.
-2. Decide through an ADR whether generic Run context, lineage, and durable
-   research decisions belong in Seex catalog application state.
-3. Add an optional research driver with strict comparison, budget enforcement,
-   Git-action advice, and Git-friendly ledger export.
-4. Add repeated-Run grouping, uncertainty-aware decisions, stop advice, and
-   search memory only after deterministic policies are validated.
-5. Feed shared alignment semantics into the separate curve viewer rather than
-   adding plotting dependencies to the Python/Rust SDK.
-
-## Validation Gates
-
-- Reproduce the case study without parsing Run names or manually deriving delta.
-- Preserve `RunStatus` lifecycle meaning and the existing Parquet metric schema.
-- Keep metric-reporting admission latency and finalization semantics unchanged.
-- Compare by step and elapsed time while preserving endpoints.
-- Emit deterministic, versioned JSON suitable for an agent to consume without
-  scraping human-readable output.
-- Return `inconclusive` when a rigor policy lacks enough evidence.
-- Diagnose mixed catalogs read-only without modifying them.
-- Keep all source and Git mutations outside Seex Core.
 
 ## Open Questions
 

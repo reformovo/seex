@@ -1,20 +1,13 @@
 use crate::data::source::ReadSession;
 use crate::domain::{DataSourceId, MAX_SELECTED_RUNS, RunRef};
-use seex::Run;
-use seex::{AlignmentQueryError, AlignmentViewport};
-use seex::{EvidenceCompleteness, EvidenceReason, ObjectiveEvidence};
 use seex::{
-    MAX_CHART_POINTS, MetricAxis, MetricCoordinate, MetricQuery, MetricQueryError, MetricRange,
-    RelativeTime,
+    AlignmentQueryError, AlignmentViewport, EvidenceCompleteness, EvidenceReason, MAX_CHART_POINTS,
+    MetricAggregate, MetricCoordinate, MetricKey, MetricQuery, MetricQueryError, MetricRange,
+    ObjectiveEvidence, Run, Step,
 };
-use seex::{MetricAggregate, MetricKey};
 use seex_plot::{DataPoint, Series, SeriesId};
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CurveAxis {
-    Step,
-    ElapsedTime,
-}
+pub use seex::AlignmentAxis as CurveAxis;
 
 /// Shared series selection for overview and detail queries.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -29,7 +22,6 @@ pub struct CurveSelection {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OverviewRequest {
     pub selection: CurveSelection,
-    pub logical_width: u32,
 }
 
 /// Closed-viewport detail query.
@@ -37,7 +29,6 @@ pub struct OverviewRequest {
 pub struct DetailRequest {
     pub selection: CurveSelection,
     pub viewport: AlignmentViewport,
-    pub logical_width: u32,
 }
 
 /// Whole-series product summaries and objective evidence for the inspector.
@@ -83,35 +74,15 @@ impl CurveSeriesSnapshot {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CurveSnapshot {
     pub viewport: AlignmentViewport,
-    pub point_budget: u32,
     /// Data-derived range, expanded to one rendered axis unit for one coordinate.
     pub real_range: Option<AlignmentViewport>,
     pub series: Vec<CurveSeriesSnapshot>,
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(all(feature = "desktop", target_os = "macos"))]
 impl CurveSnapshot {
-    /// Returns shallow point ownership without instrumenting the production path.
-    pub fn resource_snapshot(&self) -> crate::performance::CurveResourceSnapshot {
-        let returned_points = self
-            .series
-            .iter()
-            .map(|curve| curve.returned_point_count)
-            .sum::<u64>();
-        let chart_points = self
-            .series
-            .iter()
-            .filter_map(|curve| curve.chart_series.as_ref())
-            .map(|series| series.points().len() as u64)
-            .sum::<u64>();
-        crate::performance::CurveResourceSnapshot {
-            requested_budget: u64::from(self.point_budget),
-            source_points: self.series.iter().map(|curve| curve.source_row_count).sum(),
-            returned_points,
-            snapshot_points: chart_points,
-            snapshot_bytes: chart_points * std::mem::size_of::<DataPoint>() as u64,
-            ..crate::performance::CurveResourceSnapshot::default()
-        }
+    pub(crate) fn curve(&self, run: &RunRef) -> Option<&CurveSeriesSnapshot> {
+        self.series.iter().find(|curve| &curve.run_ref == run)
     }
 }
 
@@ -128,20 +99,20 @@ pub enum QueryError {
     MetricQuery(#[from] MetricQueryError),
     #[error("a chart can contain at most {MAX_SELECTED_RUNS} curves; got {count}")]
     TooManyCurves { count: usize },
-    #[error("ElapsedTime chart queries are disabled in P0")]
+    #[error("Charts currently support only the Step axis")]
     ElapsedTimeUnsupported,
     #[error("Reader returned a coordinate on the wrong axis")]
     ReaderAxisMismatch,
 }
 
 impl ReadSession {
-    /// Queries the full non-negative axis at one point per physical pixel.
+    /// Queries the full non-negative Step axis.
     ///
     /// # Errors
     ///
     /// Returns [`QueryError`] when the request cannot be planned or executed.
     pub fn query_overview(&self, request: &OverviewRequest) -> Result<CurveSnapshot, QueryError> {
-        self.query_overview_until(request, &mut || false, &mut |_| true, &mut |_| {})
+        self.query_overview_until(request, &mut || false, &mut |_| true)
             .map(|snapshot| snapshot.expect("non-cancellable query should return a snapshot"))
     }
 
@@ -150,31 +121,23 @@ impl ReadSession {
         request: &OverviewRequest,
         is_superseded: &mut dyn FnMut() -> bool,
         register: &mut dyn FnMut(seex::ReaderInterrupt) -> bool,
-        trace: &mut dyn FnMut(&'static str),
     ) -> Result<Option<CurveSnapshot>, QueryError> {
-        let viewport = match request.selection.axis {
-            CurveAxis::Step => AlignmentViewport::new(0, i64::MAX)?,
-            CurveAxis::ElapsedTime => AlignmentViewport::new(i64::MIN, i64::MAX)?,
-        };
         query_curves(
             self,
             &request.selection,
-            viewport,
-            overview_budget(request.logical_width),
-            true,
+            AlignmentViewport::new(0, i64::MAX)?,
             is_superseded,
             register,
-            trace,
         )
     }
 
-    /// Queries a closed detail viewport at two points per physical pixel.
+    /// Queries a closed Step viewport.
     ///
     /// # Errors
     ///
     /// Returns [`QueryError`] when the request cannot be planned or executed.
     pub fn query_detail(&self, request: &DetailRequest) -> Result<CurveSnapshot, QueryError> {
-        self.query_detail_until(request, &mut || false, &mut |_| true, &mut |_| {})
+        self.query_detail_until(request, &mut || false, &mut |_| true)
             .map(|snapshot| snapshot.expect("non-cancellable query should return a snapshot"))
     }
 
@@ -183,17 +146,13 @@ impl ReadSession {
         request: &DetailRequest,
         is_superseded: &mut dyn FnMut() -> bool,
         register: &mut dyn FnMut(seex::ReaderInterrupt) -> bool,
-        trace: &mut dyn FnMut(&'static str),
     ) -> Result<Option<CurveSnapshot>, QueryError> {
         query_curves(
             self,
             &request.selection,
             request.viewport,
-            detail_budget(request.logical_width),
-            false,
             is_superseded,
             register,
-            trace,
         )
     }
 
@@ -252,76 +211,14 @@ impl ReadSession {
     }
 }
 
-pub(crate) fn overview_budget(logical_width: u32) -> u32 {
-    let _ = logical_width;
-    MAX_CHART_POINTS as u32
-}
-
-pub(crate) fn detail_budget(logical_width: u32) -> u32 {
-    let _ = logical_width;
-    MAX_CHART_POINTS as u32
-}
-
-struct PanelStageProfile {
-    request: u64,
-    started: std::time::Instant,
-    attempt: usize,
-    next: usize,
-    current: Option<usize>,
-}
-impl PanelStageProfile {
-    fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Self {
-            request: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            started: std::time::Instant::now(),
-            attempt: 0,
-            next: 0,
-            current: None,
-        }
-    }
-    fn emit(&mut self, phase: &'static str, runs: &[seex::RunId]) {
-        if phase == "fresh_open_start" {
-            self.attempt += 1;
-            self.next = 0;
-            self.current = None;
-        }
-        if phase == "curve_start" {
-            assert!(
-                self.next < runs.len(),
-                "trace curve order exceeds requested Runs"
-            );
-            self.current = Some(self.next);
-            self.next += 1;
-        }
-        let run = self.current.map(|i| runs[i].as_str());
-        eprintln!(
-            "SEEX_PANEL_STAGE request={} attempt={} run={run:?} phase={phase} elapsed_ns={}",
-            self.request,
-            self.attempt,
-            self.started.elapsed().as_nanos()
-        );
-        if matches!(phase, "curve_finish" | "curve_error") {
-            self.current = None;
-        }
-    }
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the read request phases are threaded explicitly to keep call sites visible"
-)]
 fn query_curves(
     session: &ReadSession,
     selection: &CurveSelection,
     viewport: AlignmentViewport,
-    point_budget: u32,
-    overview: bool,
     is_superseded: &mut dyn FnMut() -> bool,
     register: &mut dyn FnMut(seex::ReaderInterrupt) -> bool,
-    trace: &mut dyn FnMut(&'static str),
 ) -> Result<Option<CurveSnapshot>, QueryError> {
-    if selection.runs.len() > crate::domain::MAX_SELECTED_RUNS {
+    if selection.runs.len() > MAX_SELECTED_RUNS {
         return Err(QueryError::TooManyCurves {
             count: selection.runs.len(),
         });
@@ -329,74 +226,43 @@ fn query_curves(
     if selection.axis == CurveAxis::ElapsedTime {
         return Err(QueryError::ElapsedTimeUnsupported);
     }
-    let run_ids = selection
+    let selected = selection
         .runs
         .iter()
         .filter(|run| run.source_id == selection.source_id)
-        .map(|run| run.run_id.clone())
         .collect::<Vec<_>>();
-    let runs = session.reader().runs_for_desktop(&run_ids)?;
-    let runs = runs
-        .into_iter()
-        .filter(|run| {
-            selection.runs.iter().any(|selected| {
-                selected.source_id == selection.source_id
-                    && selected.project_id == run.project_id
-                    && selected.run_id == run.run_id
-            })
-        })
-        .collect::<Vec<_>>();
-    let query = MetricQuery::new(
-        desktop_metric_range(selection.axis, viewport, overview),
-        point_budget as usize,
-    )?;
-    let requested = runs
+    let run_ids = selected
         .iter()
         .map(|run| run.run_id.clone())
         .collect::<Vec<_>>();
-    let mut profile = std::env::var_os("SEEX_PANEL_STAGE_TIMING").map(|_| PanelStageProfile::new());
-    if let Some(p) = &mut profile {
-        p.emit("reader_start", &requested);
-    }
-    let result = session.reader().query_metrics_for_desktop_with_interrupt(
+    let runs = session.reader().runs_for_desktop(&run_ids)?;
+    let runs = selected
+        .into_iter()
+        .zip(runs)
+        .filter(|(selected, run)| selected.project_id == run.project_id)
+        .collect::<Vec<_>>();
+    let requested = runs
+        .iter()
+        .map(|(_, run)| run.run_id.clone())
+        .collect::<Vec<_>>();
+    let query = MetricQuery::new(desktop_metric_range(viewport), MAX_CHART_POINTS)?;
+    let Some(evidence) = session.reader().query_metrics_for_desktop_with_interrupt(
         &requested,
         &selection.metric_key,
         &query,
         is_superseded,
         register,
-        &mut |phase| {
-            trace(phase);
-            if let Some(p) = &mut profile {
-                p.emit(phase, &requested);
-            }
-        },
-    );
-    if let Some(p) = &mut profile {
-        p.emit(
-            match &result {
-                Ok(Some(_)) => "reader_finish",
-                Ok(None) => "reader_cancelled",
-                Err(_) => "reader_error",
-            },
-            &requested,
-        );
-    }
-    let Some(evidence) = result? else {
+        &mut |_| {},
+    )?
+    else {
         return Ok(None);
     };
     let mut real_bounds: Option<(i64, i64)> = None;
-    let mut series = Vec::with_capacity(selection.runs.len());
-    for (run, evidence) in runs.into_iter().zip(evidence) {
+    let mut series = Vec::with_capacity(runs.len());
+    for ((run_ref, run), evidence) in runs.into_iter().zip(evidence) {
         if is_superseded() {
             return Ok(None);
         }
-        let Some(run_ref) = selection.runs.iter().find(|selected| {
-            selected.source_id == selection.source_id
-                && selected.project_id == run.project_id
-                && selected.run_id == run.run_id
-        }) else {
-            continue;
-        };
         let drawable = matches!(
             evidence.completeness(),
             EvidenceCompleteness::Complete | EvidenceCompleteness::Partial
@@ -408,13 +274,14 @@ fn query_curves(
         let chart_points = if drawable {
             let mut points = Vec::with_capacity(evidence.samples().len());
             for sample in evidence.samples() {
-                let axis_value = desktop_axis_value(selection.axis, sample.coordinate)?;
-                if axis_value >= viewport.start() && axis_value <= viewport.end() {
-                    real_bounds = Some(match real_bounds {
-                        Some((start, end)) => (start.min(axis_value), end.max(axis_value)),
-                        None => (axis_value, axis_value),
-                    });
-                }
+                let MetricCoordinate::Step(step) = sample.coordinate else {
+                    return Err(QueryError::ReaderAxisMismatch);
+                };
+                let axis_value = step.value();
+                real_bounds = Some(match real_bounds {
+                    Some((start, end)) => (start.min(axis_value), end.max(axis_value)),
+                    None => (axis_value, axis_value),
+                });
                 points.push(DataPoint::new(axis_value as f64, sample.point.value_f64));
             }
             Some(points)
@@ -440,43 +307,20 @@ fn query_curves(
     }
     Ok(Some(CurveSnapshot {
         viewport,
-        point_budget,
         real_range,
         series,
     }))
 }
 
-fn desktop_metric_range(
-    axis: CurveAxis,
-    viewport: AlignmentViewport,
-    overview: bool,
-) -> MetricRange {
-    let end = viewport.end().saturating_add(1);
-    match axis {
-        // Overview covers the whole Step axis. An open-ended range avoids the
-        // `i64::MAX - 1` boundary that a closed-to-half-open conversion implies.
-        CurveAxis::Step if overview => MetricRange::StepsFrom {
-            start: seex::Step::new(0),
+// The Viewer includes both endpoints. The Reader uses a half-open range.
+fn desktop_metric_range(viewport: AlignmentViewport) -> MetricRange {
+    let start = Step::new(viewport.start());
+    match viewport.end().checked_add(1) {
+        Some(end) => MetricRange::Steps {
+            start,
+            end: Step::new(end),
         },
-        CurveAxis::Step => MetricRange::Steps {
-            start: seex::Step::new(viewport.start()),
-            end: seex::Step::new(end),
-        },
-        CurveAxis::ElapsedTime if viewport.start() == i64::MIN && viewport.end() == i64::MAX => {
-            MetricRange::All(MetricAxis::RelativeTime)
-        }
-        CurveAxis::ElapsedTime => MetricRange::RelativeTime {
-            start: RelativeTime::from_millis(viewport.start()),
-            end: RelativeTime::from_millis(end),
-        },
-    }
-}
-
-fn desktop_axis_value(axis: CurveAxis, coordinate: MetricCoordinate) -> Result<i64, QueryError> {
-    match (axis, coordinate) {
-        (CurveAxis::Step, MetricCoordinate::Step(value)) => Ok(value.value()),
-        (CurveAxis::ElapsedTime, MetricCoordinate::RelativeTime(value)) => Ok(value.as_millis()),
-        _ => Err(QueryError::ReaderAxisMismatch),
+        None => MetricRange::StepsFrom { start },
     }
 }
 
@@ -506,41 +350,25 @@ fn brushable_range(
 mod tests {
     use super::{
         CurveAxis, CurveSelection, DataSourceId, InspectorRequest, MetricKey, OverviewRequest,
-        ReadSession, RunRef, brushable_range, detail_budget, overview_budget,
+        ReadSession, RunRef, brushable_range, desktop_metric_range,
     };
-    use seex::{Client, LogOptions, ProjectId, RunOptions};
+    use seex::{AlignmentViewport, Client, LogOptions, MetricRange, ProjectId, RunOptions, Step};
     use seex_plot::{AxisRange, BrushState};
 
     #[test]
-    fn panel_trace_tracks_filtered_run_order_and_resets_on_retry() {
-        let runs = [seex::RunId::from_string("b"), seex::RunId::from_string("a")];
-        let mut p = super::PanelStageProfile::new();
-        p.emit("fresh_open_start", &runs);
-        p.emit("curve_start", &runs);
-        assert_eq!(p.current.map(|i| runs[i].as_str()), Some("b"));
-        p.emit("curve_finish", &runs);
-        assert_eq!(p.current, None);
-        p.emit("curve_start", &runs);
-        assert_eq!(p.current.map(|i| runs[i].as_str()), Some("a"));
-        p.emit("curve_error", &runs);
-        p.emit("fresh_open_start", &runs);
-        assert_eq!(p.attempt, 2);
-        p.emit("curve_start", &runs);
-        assert_eq!(p.current.map(|i| runs[i].as_str()), Some("b"));
-    }
-
-    #[test]
-    fn screen_budgets_clamp_density_and_overflow() {
+    fn closed_viewports_include_the_last_step_even_at_i64_max() {
         assert_eq!(
-            [
-                overview_budget(1),
-                overview_budget(900),
-                overview_budget(9_000),
-                detail_budget(1),
-                detail_budget(2_500),
-                detail_budget(u32::MAX)
-            ],
-            [1_024; 6]
+            desktop_metric_range(AlignmentViewport::new(7, 7).unwrap()),
+            MetricRange::Steps {
+                start: Step::new(7),
+                end: Step::new(8)
+            }
+        );
+        assert_eq!(
+            desktop_metric_range(AlignmentViewport::new(i64::MAX, i64::MAX).unwrap()),
+            MetricRange::StepsFrom {
+                start: Step::new(i64::MAX)
+            }
         );
     }
 
@@ -582,10 +410,7 @@ mod tests {
             axis: CurveAxis::ElapsedTime,
         };
 
-        let error = session.query_overview(&OverviewRequest {
-            selection: selection.clone(),
-            logical_width: 500,
-        });
+        let error = session.query_overview(&OverviewRequest { selection });
         assert!(matches!(
             error,
             Err(super::QueryError::ElapsedTimeUnsupported)

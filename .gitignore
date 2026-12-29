@@ -13,25 +13,15 @@ target/
 # Virtual environments
 .venv/
 
-# Local P3 layout diagnostics (catalogs, Parquet, profiles)
-/.tmp/p3-*/
-# Local Native v5 diagnostics; never commit stores or raw captures.
-/.tmp/v5-*
-
-# Local environment files
+# Local stores, scratch data and environment files
+/.tmp/
 .env
 .env.*
 .seex/
 
-# IDE and editor files
+# Local development tools
+.agents/
+.delta/
 .omo/
+.slim/
 .zed/
-
-# Deepwork progress files (local session state)
-.slim/deepwork/
-
-# Agent CLI files; the project-shared land skill is tracked
-.agents/*
-!.agents/skills/
-.agents/skills/*
-!.agents/skills/land/

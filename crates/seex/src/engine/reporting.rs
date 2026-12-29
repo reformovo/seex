@@ -11,12 +11,6 @@ use crate::engine::EngineError;
 use crate::model::metric::{MetricKey, Step};
 use crate::model::run::RunId;
 
-#[cfg(test)]
-#[allow(
-    dead_code,
-    reason = "retained for crate-local reporter acceptance tests"
-)]
-const DEFAULT_METRIC_BUFFER_CAPACITY: usize = 65_536;
 const METRIC_BATCH_MAX_REPORTS: usize = 16_384;
 const METRIC_BATCH_MAX_AGE: Duration = Duration::from_millis(10);
 const WRITER_MAX_RETRIES: usize = 5;
@@ -37,15 +31,6 @@ pub struct MetricReporter {
 }
 
 impl MetricReporter {
-    #[cfg(test)]
-    #[allow(
-        dead_code,
-        reason = "retained for crate-local reporter acceptance tests"
-    )]
-    pub fn open(connection: Arc<Mutex<ProjectConnection>>) -> Self {
-        Self::open_with_capacity(connection, DEFAULT_METRIC_BUFFER_CAPACITY)
-    }
-
     pub fn open_with_capacity(connection: Arc<Mutex<ProjectConnection>>, capacity: usize) -> Self {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let diagnostics = Arc::new(MetricReporterDiagnosticsInner::default());
@@ -667,15 +652,9 @@ fn sanitize_metric_write_error(error: &EngineError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::bootstrap::open_native_connection;
-    use crate::engine::write::NativeWriteStore;
     use crate::model::types::ProjectId;
-
-    #[test]
-    fn metric_report_struct_footprint_matches_capacity_planning() {
-        assert_eq!(std::mem::size_of::<MetricReport>(), 80);
-        assert_eq!(std::mem::align_of::<MetricReport>(), 8);
-    }
+    use crate::storage::bootstrap::open_native_connection;
+    use crate::storage::write::NativeWriteStore;
 
     #[test]
     fn report_metric_returns_queue_full_when_buffer_is_full() {

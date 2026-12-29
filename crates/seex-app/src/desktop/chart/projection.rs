@@ -7,7 +7,7 @@ use seex_plot::{AxisRange, LinearScale, ScreenPoint, Viewport, visible_y_range_f
 use crate::data::query::CurveSnapshot;
 use crate::domain::RunRef;
 
-pub(super) fn projected_point(bounds: Bounds<Pixels>, projected: ScreenPoint) -> Point<Pixels> {
+fn projected_point(bounds: Bounds<Pixels>, projected: ScreenPoint) -> Point<Pixels> {
     point(
         bounds.origin.x + px(projected.x as f32),
         bounds.origin.y + px(projected.y as f32),

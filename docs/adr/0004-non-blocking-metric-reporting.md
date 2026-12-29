@@ -1,7 +1,9 @@
 # ADR 0004: Non-Blocking Metric Reporting
 
 ## Status
-Accepted.
+The non-blocking design remains. The original silent-drop policy below was
+superseded by [ADR 0005](0005-async-metric-reporting-admission.md). A full
+queue rejects the report with a visible error.
 
 ## Context
 `run.log(...)` is called from the training hot path. Slow storage, aggregate

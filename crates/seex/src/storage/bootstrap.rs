@@ -1,12 +1,8 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::storage::sql::string_literal as sql_string_literal;
 use crate::storage::{CatalogWriteGuard, StorageError};
 
-const DUCKLAKE_ALIAS: &str = "dl";
-const DUCKDB_CATALOG_ALIAS: &str = "seex_catalog";
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 30_000;
 const SQLITE_JOURNAL_MODE: &str = "WAL";
 const STORAGE_FORMAT_VERSION: i64 = 5;
@@ -24,174 +20,23 @@ impl NativeConnectionMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum CatalogBackend {
-    DuckDb,
-    Sqlite,
-}
-
-impl CatalogBackend {
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name {
-            "duckdb" => Some(Self::DuckDb),
-            "sqlite" => Some(Self::Sqlite),
-            _ => None,
-        }
-    }
-
-    fn adapter(self) -> CatalogAdapter {
-        match self {
-            Self::DuckDb => CatalogAdapter::duckdb(),
-            Self::Sqlite => CatalogAdapter::sqlite(),
-        }
-    }
-}
-
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct NativeStorageConfig {
-    catalog_backend: CatalogBackend,
     catalog_path: PathBuf,
     data_path: PathBuf,
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct NativeReadIdentity {
-    catalog_backend: CatalogBackend,
-    catalog_path: PathBuf,
-    data_path: PathBuf,
-}
-
-pub(crate) struct NativeReadDatabase(Arc<Mutex<duckdb::Connection>>);
-
-type NativeReadRegistry = HashMap<NativeReadIdentity, Weak<Mutex<duckdb::Connection>>>;
-
-static NATIVE_READ_DATABASES: OnceLock<Mutex<NativeReadRegistry>> = OnceLock::new();
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct CatalogAdapter {
-    backend: CatalogBackend,
-    default_catalog_filename: &'static str,
-    ducklake_alias: &'static str,
-    catalog_application_database: &'static str,
-    ducklake_path_prefix: &'static str,
-    attach_type_clause: Option<&'static str>,
-}
-
-impl CatalogAdapter {
-    const fn duckdb() -> Self {
-        Self {
-            backend: CatalogBackend::DuckDb,
-            default_catalog_filename: "catalog.ducklake",
-            ducklake_alias: DUCKLAKE_ALIAS,
-            catalog_application_database: DUCKDB_CATALOG_ALIAS,
-            ducklake_path_prefix: "",
-            attach_type_clause: Some("TYPE ducklake"),
-        }
-    }
-
-    const fn sqlite() -> Self {
-        Self {
-            backend: CatalogBackend::Sqlite,
-            default_catalog_filename: "catalog.sqlite",
-            ducklake_alias: DUCKLAKE_ALIAS,
-            catalog_application_database: DUCKDB_CATALOG_ALIAS,
-            ducklake_path_prefix: "ducklake:sqlite:",
-            attach_type_clause: None,
-        }
-    }
-
-    fn attach_ducklake_statement(
-        &self,
-        catalog_path: &Path,
-        data_path: &Path,
-        mode: NativeConnectionMode,
-    ) -> String {
-        let catalog_uri = format!(
-            "{}{}",
-            self.ducklake_path_prefix,
-            catalog_path.to_string_lossy()
-        );
-        let catalog_uri = sql_string_literal(&catalog_uri);
-        let data_path = sql_string_literal(data_path.to_string_lossy().as_ref());
-        let attach_type_clause = self
-            .attach_type_clause
-            .map(|clause| format!("                 {clause},\n"))
-            .unwrap_or_default();
-        let read_only_clause = match mode {
-            NativeConnectionMode::Write | NativeConnectionMode::WriteExisting => String::new(),
-            NativeConnectionMode::ReadOnly => "                 READ_ONLY,\n".to_owned(),
-        };
-        let metadata_parameters = match (self.backend, mode) {
-            (CatalogBackend::DuckDb, _) => String::new(),
-            (
-                CatalogBackend::Sqlite,
-                NativeConnectionMode::Write | NativeConnectionMode::WriteExisting,
-            ) => format!(
-                "                 METADATA_PARAMETERS MAP {{'busy_timeout': \
-                 '{SQLITE_BUSY_TIMEOUT_MS}', 'journal_mode': '{SQLITE_JOURNAL_MODE}'}},\n"
-            ),
-            (CatalogBackend::Sqlite, NativeConnectionMode::ReadOnly) => format!(
-                "                 METADATA_PARAMETERS MAP {{'busy_timeout': \
-                 '{SQLITE_BUSY_TIMEOUT_MS}'}},\n"
-            ),
-        };
-        format!(
-            "ATTACH {catalog_uri} AS {} (
-{attach_type_clause}{read_only_clause}{metadata_parameters}                 DATA_PATH {data_path},
-                 OVERRIDE_DATA_PATH true,
-                 METADATA_CATALOG '{}'
-             );",
-            self.ducklake_alias, self.catalog_application_database
-        )
-    }
-
-    fn setup_catalog_application_tables(
-        &self,
-        connection: &duckdb::Connection,
-        _catalog_path: &Path,
-    ) -> Result<(), StorageError> {
-        connection
-            .execute_batch(&format!("USE {};", self.catalog_application_database))
-            .map_err(|source| StorageError::StorageDuckDb {
-                operation: "selecting Seex catalog tables",
-                name: self.catalog_application_database.to_owned(),
-                source,
-            })?;
-        Ok(())
-    }
 }
 
 impl NativeStorageConfig {
-    pub fn duckdb(
-        root_path: &Path,
-        catalog_path: Option<PathBuf>,
-        data_path: Option<PathBuf>,
-    ) -> Self {
-        Self::with_backend(CatalogBackend::DuckDb, root_path, catalog_path, data_path)
-    }
-
-    pub fn with_backend(
-        catalog_backend: CatalogBackend,
-        root_path: &Path,
-        catalog_path: Option<PathBuf>,
-        data_path: Option<PathBuf>,
-    ) -> Self {
-        let seex_path = root_path.join(".seex");
-        let adapter = catalog_backend.adapter();
+    pub fn new(root: &Path, catalog_path: Option<PathBuf>, data_path: Option<PathBuf>) -> Self {
+        let local = root.join(".seex");
         Self {
-            catalog_backend,
-            catalog_path: catalog_path
-                .unwrap_or_else(|| seex_path.join(adapter.default_catalog_filename)),
-            data_path: data_path.unwrap_or_else(|| seex_path.join("data")),
+            catalog_path: catalog_path.unwrap_or_else(|| local.join("catalog.sqlite")),
+            data_path: data_path.unwrap_or_else(|| local.join("data")),
         }
     }
 
     pub(crate) fn catalog_path(&self) -> &Path {
-        self.catalog_path.as_path()
-    }
-
-    pub(crate) fn catalog_backend(&self) -> CatalogBackend {
-        self.catalog_backend
+        &self.catalog_path
     }
 }
 
@@ -224,8 +69,9 @@ pub(crate) fn catalog_lock_namespace(catalog_path: &Path) -> Result<PathBuf, Sto
     Ok(parent.join(namespace))
 }
 
+#[cfg(test)]
 pub fn open_native_connection(root_path: &Path) -> Result<duckdb::Connection, StorageError> {
-    open_native_connection_with_config(NativeStorageConfig::duckdb(root_path, None, None))
+    open_native_connection_with_config(NativeStorageConfig::new(root_path, None, None))
 }
 
 pub fn open_native_connection_with_config(
@@ -246,53 +92,10 @@ pub(crate) fn open_existing_writer_connection_with_config(
     open_native_connection_with_mode(config, NativeConnectionMode::WriteExisting)
 }
 
-pub(crate) fn open_existing_client_connection_with_config(
-    config: NativeStorageConfig,
-) -> Result<duckdb::Connection, StorageError> {
-    let _guard =
-        CatalogWriteGuard::acquire(&config.catalog_path, std::time::Duration::from_secs(30))?;
-    let writer = open_existing_writer_connection_with_config(config.clone())?;
-    flush_pending_in_locked_connection(&writer)?;
-    repair_pending_series(&writer)?;
-    drop(writer);
-    open_existing_native_connection_with_config(config)
-}
-
-pub(crate) fn open_shared_existing_local_connection_with_config(
-    config: NativeStorageConfig,
-) -> Result<(duckdb::Connection, NativeReadDatabase), StorageError> {
-    let identity = NativeReadIdentity {
-        catalog_backend: config.catalog_backend,
-        catalog_path: config.catalog_path.clone(),
-        data_path: config.data_path.clone(),
-    };
-    let databases = NATIVE_READ_DATABASES.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut databases = databases.lock().unwrap_or_else(|error| error.into_inner());
-    let owner = match databases.get(&identity).and_then(Weak::upgrade) {
-        Some(owner) => owner,
-        None => {
-            let connection =
-                open_native_connection_with_mode(config, NativeConnectionMode::ReadOnly)?;
-            connection.execute_batch("SET enable_external_file_cache=false;")?;
-            let owner = Arc::new(Mutex::new(connection));
-            databases.insert(identity, Arc::downgrade(&owner));
-            owner
-        }
-    };
-    drop(databases);
-    let connection = owner
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .try_clone()?;
-    connection.execute_batch("USE seex_catalog;")?;
-    Ok((connection, NativeReadDatabase(owner)))
-}
-
 fn open_native_connection_with_mode(
     config: NativeStorageConfig,
     mode: NativeConnectionMode,
 ) -> Result<duckdb::Connection, StorageError> {
-    let connection_started = std::time::Instant::now();
     let must_exist = mode.must_exist();
     let _catalog_guard = if must_exist {
         None
@@ -319,34 +122,13 @@ fn open_native_connection_with_mode(
             source,
         })?;
     }
-    let phase_started = std::time::Instant::now();
     let connection = open_duckdb_connection()?;
-    record_write_timing("connection_duckdb_open", phase_started.elapsed());
-    let phase_started = std::time::Instant::now();
-    attach_ducklake_with_backend_and_mode(
-        &connection,
-        config.catalog_backend,
-        &config.catalog_path,
-        &config.data_path,
-        mode,
-    )?;
-    record_write_timing("connection_ducklake_attach", phase_started.elapsed());
-    let phase_started = std::time::Instant::now();
-    setup_catalog_adapter(&connection, config.catalog_backend, &config.catalog_path)?;
-    record_write_timing("connection_catalog_adapter", phase_started.elapsed());
-    if !matches!(mode, NativeConnectionMode::ReadOnly) {
-        record_write_timing("connection_attach", connection_started.elapsed());
-    }
-    let phase_started = std::time::Instant::now();
+    attach_ducklake(&connection, &config.catalog_path, &config.data_path, mode)?;
     if !must_exist && !catalog_preexisted {
         initialize_storage_tables(&connection)?;
     } else {
         validate_storage_format(&connection)?;
     }
-    record_write_timing(
-        "connection_format_setup_or_validate",
-        phase_started.elapsed(),
-    );
     if matches!(mode, NativeConnectionMode::Write) {
         flush_pending_in_locked_connection(&connection)?;
         repair_pending_series(&connection)?;
@@ -389,43 +171,24 @@ fn repair_pending_series(connection: &duckdb::Connection) -> Result<(), StorageE
     Ok(())
 }
 
-pub(crate) fn record_write_timing(stage: &str, elapsed: std::time::Duration) {
-    if std::env::var_os("SEEX_WRITE_TIMING").is_some() {
-        eprintln!(
-            "seex_write_timing,pid={},stage={stage},elapsed_ns={}",
-            std::process::id(),
-            elapsed.as_nanos()
-        );
-    }
-}
-
 /// Retries a pending terminal flush while the caller holds the catalog write lock.
 pub(crate) fn flush_pending_in_locked_connection(
     connection: &duckdb::Connection,
 ) -> Result<bool, StorageError> {
-    let marker_started = std::time::Instant::now();
-    let pending_result = connection.query_row(
+    let pending = connection.query_row(
         "SELECT value FROM seex_storage_metadata WHERE key = 'flush_pending'",
         [],
         |row| row.get::<_, i64>(0),
-    );
-    record_write_timing("flush_pending_marker_read", marker_started.elapsed());
-    let pending = pending_result?;
+    )?;
     if pending == 0 {
         return Ok(false);
     }
-    let sql_started = std::time::Instant::now();
-    let flush_result = connection
-        .execute_batch("CALL ducklake_flush_inlined_data('dl', table_name => 'metric_points');");
-    record_write_timing("flush_recovery_sql", sql_started.elapsed());
-    flush_result?;
-    let marker_started = std::time::Instant::now();
-    let clear_result = connection.execute(
+    connection
+        .execute_batch("CALL ducklake_flush_inlined_data('dl', table_name => 'metric_points');")?;
+    connection.execute(
         "UPDATE seex_storage_metadata SET value = 0 WHERE key = 'flush_pending'",
         [],
-    );
-    record_write_timing("flush_pending_marker_clear", marker_started.elapsed());
-    clear_result?;
+    )?;
     Ok(true)
 }
 
@@ -445,79 +208,62 @@ fn verify_catalog_exists(catalog_path: &Path) -> Result<(), StorageError> {
     }
 }
 
-pub fn attach_ducklake(
-    connection: &duckdb::Connection,
+fn attach_ducklake_statement(
     catalog_path: &Path,
     data_path: &Path,
-) -> Result<(), StorageError> {
-    attach_ducklake_with_backend(connection, CatalogBackend::DuckDb, catalog_path, data_path)
-}
-
-pub fn attach_ducklake_with_backend(
-    connection: &duckdb::Connection,
-    catalog_backend: CatalogBackend,
-    catalog_path: &Path,
-    data_path: &Path,
-) -> Result<(), StorageError> {
-    attach_ducklake_with_backend_and_mode(
-        connection,
-        catalog_backend,
-        catalog_path,
-        data_path,
-        NativeConnectionMode::Write,
+    mode: NativeConnectionMode,
+) -> String {
+    let catalog = sql_string_literal(&format!(
+        "ducklake:sqlite:{}",
+        catalog_path.to_string_lossy()
+    ));
+    let data = sql_string_literal(&data_path.to_string_lossy());
+    let options = match mode {
+        NativeConnectionMode::ReadOnly => format!(
+            "READ_ONLY, METADATA_PARAMETERS MAP {{'busy_timeout': '{SQLITE_BUSY_TIMEOUT_MS}'}}"
+        ),
+        NativeConnectionMode::Write | NativeConnectionMode::WriteExisting => format!(
+            "METADATA_PARAMETERS MAP {{'busy_timeout': '{SQLITE_BUSY_TIMEOUT_MS}', \
+             'journal_mode': '{SQLITE_JOURNAL_MODE}'}}"
+        ),
+    };
+    format!(
+        "ATTACH {catalog} AS dl (
+             {options},
+             DATA_PATH {data},
+             OVERRIDE_DATA_PATH true,
+             METADATA_CATALOG 'seex_catalog'
+         );"
     )
 }
 
-fn attach_ducklake_with_backend_and_mode(
+fn attach_ducklake(
     connection: &duckdb::Connection,
-    catalog_backend: CatalogBackend,
     catalog_path: &Path,
     data_path: &Path,
     mode: NativeConnectionMode,
 ) -> Result<(), StorageError> {
-    let storage_name = format!(
-        "{}, {}",
-        path_basename(catalog_path),
-        path_basename(data_path)
-    );
-    let adapter = catalog_backend.adapter();
+    let attach = attach_ducklake_statement(catalog_path, data_path, mode);
     connection
         .execute_batch(&format!(
-            "INSTALL ducklake;
-         LOAD ducklake;
-         {}",
-            adapter.attach_ducklake_statement(catalog_path, data_path, mode)
+            "INSTALL ducklake; LOAD ducklake; {attach} USE seex_catalog;"
         ))
         .map_err(|source| StorageError::StorageDuckDb {
             operation: "attaching DuckLake catalog",
-            name: storage_name,
+            name: format!(
+                "{}, {}",
+                path_basename(catalog_path),
+                path_basename(data_path)
+            ),
             source,
-        })?;
-    Ok(())
-}
-
-pub fn setup_catalog_adapter(
-    connection: &duckdb::Connection,
-    catalog_backend: CatalogBackend,
-    catalog_path: &Path,
-) -> Result<(), StorageError> {
-    catalog_backend
-        .adapter()
-        .setup_catalog_application_tables(connection, catalog_path)
-}
-
-pub fn setup_duckdb_catalog_adapter(
-    connection: &duckdb::Connection,
-    catalog_path: &Path,
-) -> Result<(), StorageError> {
-    setup_catalog_adapter(connection, CatalogBackend::DuckDb, catalog_path)
+        })
 }
 
 fn open_duckdb_connection() -> Result<duckdb::Connection, StorageError> {
     Ok(duckdb::Connection::open_in_memory()?)
 }
 
-pub fn initialize_storage_tables(connection: &duckdb::Connection) -> Result<(), StorageError> {
+fn initialize_storage_tables(connection: &duckdb::Connection) -> Result<(), StorageError> {
     connection.execute_batch(&format!(
         "CREATE TABLE IF NOT EXISTS seex_projects (
              project_id VARCHAR NOT NULL,
@@ -643,8 +389,7 @@ mod tests {
     fn catalog_creates_project_run_and_sequence_indexes() -> Result<(), Box<dyn std::error::Error>>
     {
         let root = tempfile::tempdir()?;
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None);
+        let config = NativeStorageConfig::new(root.path(), None, None);
         let connection = open_native_connection_with_config(config.clone())?;
         let catalog = sql_string_literal(config.catalog_path.to_string_lossy().as_ref());
         let index_count: i64 = connection.query_row(
@@ -665,7 +410,7 @@ mod tests {
     #[test]
     fn existing_connection_rejects_missing_catalog_without_creating_store() {
         let root_path = std::env::temp_dir().join(format!("seex-missing-{}", uuid::Uuid::new_v4()));
-        let config = NativeStorageConfig::duckdb(&root_path, None, None);
+        let config = NativeStorageConfig::new(&root_path, None, None);
 
         let error = open_existing_native_connection_with_config(config)
             .expect_err("missing catalog should fail");
@@ -674,7 +419,7 @@ mod tests {
             matches!(error, StorageError::CatalogNotFound { .. }),
             "expected missing catalog error, got {error:?}",
         );
-        assert_eq!(error.to_string(), "catalog not found: catalog.ducklake");
+        assert_eq!(error.to_string(), "catalog not found: catalog.sqlite");
         assert!(!root_path.exists());
     }
 
@@ -682,27 +427,17 @@ mod tests {
     fn existing_connection_rejects_catalog_without_storage_format_marker()
     -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config = NativeStorageConfig::duckdb(root.path(), None, None);
-        drop(open_native_connection_with_config(config.clone())?);
-        let connection = open_duckdb_connection()?;
-        attach_ducklake_with_backend(
-            &connection,
-            CatalogBackend::DuckDb,
-            config.catalog_path(),
-            &config.data_path,
-        )?;
+        let config = NativeStorageConfig::new(root.path(), None, None);
+        let connection = open_native_connection_with_config(config.clone())?;
         connection.execute_batch("DROP TABLE seex_catalog.seex_storage_metadata;")?;
         drop(connection);
 
         let error = open_existing_native_connection_with_config(config).unwrap_err();
         assert!(error.to_string().contains("native storage format marker"));
 
-        let writer_error = open_native_connection_with_config(NativeStorageConfig::duckdb(
-            root.path(),
-            None,
-            None,
-        ))
-        .expect_err("writers must reject stores without a format marker");
+        let writer_error =
+            open_native_connection_with_config(NativeStorageConfig::new(root.path(), None, None))
+                .expect_err("writers must reject stores without a format marker");
         assert!(
             writer_error
                 .to_string()
@@ -712,266 +447,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "independent read-only verification of a retained large reporting store"]
-    fn verify_large_reporting_store() -> Result<(), Box<dyn std::error::Error>> {
-        let root = PathBuf::from(std::env::var("SEEX_LARGE_ROOT")?);
-        let expected: i64 = std::env::var("SEEX_LARGE_EXPECTED")?.parse()?;
-        let connection = open_existing_native_connection_with_config(
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, &root, None, None),
-        )?;
-        let actual: (i64, f64, i64, i64) = connection.query_row(
-            "SELECT count(*), sum(value_f64), min(step), max(step)
-             FROM dl.metric_points WHERE run_id='large-run' AND metric_key='loss'",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        assert_eq!(actual, (expected, expected as f64, 0, expected - 1));
-        let summary: i64 = connection.query_row(
-            "SELECT effective_count FROM seex_metric_aggregates WHERE run_id='large-run' AND metric_key='loss'",
-            [], |row| row.get(0),
-        )?;
-        assert_eq!(summary, expected);
-        let versions: (String, String) = connection.query_row(
-            "SELECT version(), extension_version FROM duckdb_extensions() WHERE extension_name='ducklake'",
-            [], |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        println!(
-            "large_verified={actual:?},duckdb={},ducklake={}",
-            versions.0, versions.1
-        );
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "read-only Parquet RG diagnostic for a retained native store"]
-    fn retained_store_row_group_diagnostic() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::model::metric::{MetricQuery, ReductionPolicy};
-        let root = PathBuf::from(std::env::var("SEEX_DIAGNOSTIC_ROOT")?);
-        let config = NativeStorageConfig::with_backend(CatalogBackend::Sqlite, &root, None, None);
-        let connection = open_existing_native_connection_with_config(config)?;
-        connection.execute_batch("SET enable_logging=true; SET logging_level='DEBUG';")?;
-        let query = MetricQuery::new(
-            crate::RunId::from_string("writer-0"),
-            crate::MetricKey::from_string("key-0"),
-            None,
-            None,
-            ReductionPolicy::screen_budget(1024, 1)?,
-        )?;
-        let result = crate::storage::ProjectMetricReader::new(&connection).query_metric(&query)?;
-        assert_eq!(result.source_row_count, 1024);
-        assert_eq!(result.points.len(), 512);
-        connection.execute_batch("SET enable_logging=false;")?;
-        let rows = connection
-            .prepare(
-                "SELECT event, count(*) FROM duckdb_logs_parsed('PhysicalOperator')
-             WHERE class = 'ParquetReader' GROUP BY event ORDER BY event",
-            )?
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        assert!(
-            rows.iter()
-                .any(|(event, count)| event == "ReadRowGroup" && *count > 0)
-        );
-        for (event, count) in rows {
-            println!("retained_rg,event={event},count={count}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "diagnostic matrix: native batch size versus DuckLake inline limit"]
-    fn batch_inline_path_matrix() -> Result<(), Box<dyn std::error::Error>> {
-        use crate::storage::{MetricWrite, ProjectConnection};
-        use std::time::Instant;
-
-        fn files(root: &Path) -> Result<(usize, u64), Box<dyn std::error::Error>> {
-            let mut pending = vec![root.to_path_buf()];
-            let (mut count, mut bytes) = (0, 0);
-            while let Some(dir) = pending.pop() {
-                for entry in std::fs::read_dir(dir)? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_dir() {
-                        pending.push(entry.path());
-                    } else if entry.path().extension().is_some_and(|ext| ext == "parquet") {
-                        count += 1;
-                        bytes += entry.metadata()?.len();
-                    }
-                }
-            }
-            Ok((count, bytes))
-        }
-        fn catalog_bytes(root: &Path) -> (u64, u64) {
-            let size = |name: &str| {
-                std::fs::metadata(root.join(".seex").join(name))
-                    .map(|m| m.len())
-                    .unwrap_or(0)
-            };
-            (size("catalog.sqlite"), size("catalog.sqlite-wal"))
-        }
-        fn inline_rows(connection: &duckdb::Connection) -> Result<i64, Box<dyn std::error::Error>> {
-            let names = connection
-                .prepare(
-                    "SELECT table_name FROM information_schema.tables
-                 WHERE table_catalog = 'seex_catalog'
-                   AND regexp_full_match(table_name, 'ducklake_inlined_data_[0-9]+_[0-9]+')",
-                )?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut count = 0;
-            for name in names {
-                count += connection.query_row(
-                    &format!(
-                        "SELECT count(*) FROM seex_catalog.main.\"{}\"",
-                        name.replace('"', "\"\"")
-                    ),
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )?;
-            }
-            Ok(count)
-        }
-        let started = Instant::now();
-        for keys in [1, 32] {
-            for limit in [1024, 4096, 8192, 16384] {
-                for batch in [256, 4096, 8192, 16384] {
-                    if started.elapsed().as_secs() >= 110 {
-                        return Err("inline matrix budget exceeded".into());
-                    }
-                    let root = tempfile::tempdir()?;
-                    let config = NativeStorageConfig::with_backend(
-                        CatalogBackend::Sqlite,
-                        root.path(),
-                        None,
-                        None,
-                    );
-                    let store = ProjectConnection::with_catalog_write_lock(
-                        open_native_connection_with_config(config.clone())?,
-                        config.clone(),
-                    );
-                    store.execute_batch(
-                        "INSERT INTO seex_projects VALUES ('probe', 'probe', now());",
-                    )?;
-                    let run = store.create_run(
-                        &crate::ProjectId::from_string("probe"),
-                        "probe",
-                        crate::RunId::from_string("probe-run"),
-                    )?;
-                    store.execute_batch(&format!(
-                        "CALL dl.set_option('data_inlining_row_limit', {limit}, table_name => 'metric_points');"
-                    ))?;
-                    let versions: (String, String) = store.query_row(
-                        "SELECT version(), extension_version FROM duckdb_extensions() WHERE extension_name='ducklake'",
-                        [], |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    println!(
-                        "inline_cell,keys={keys},limit={limit},batch={batch},duckdb={},ducklake={}",
-                        versions.0, versions.1
-                    );
-                    for start in (0..16384).step_by(batch) {
-                        let end = (start + batch).min(16384);
-                        let rows = (start..end)
-                            .map(|step| MetricWrite {
-                                run_id: run.run_id.as_str().to_owned(),
-                                metric_key: format!("key-{}", step % keys),
-                                step: step as i64,
-                                value_f64: 1.0,
-                                timestamp_millis: 1_700_000_000_000,
-                                ingested_at_millis: 1_700_000_000_000,
-                            })
-                            .collect::<Vec<_>>();
-                        let append = Instant::now();
-                        store.append_metric_batch(&rows)?;
-                        let append_ns = append.elapsed().as_nanos();
-                        let read = open_existing_native_connection_with_config(config.clone())?;
-                        let count: i64 =
-                            read.query_row("SELECT count(*) FROM dl.metric_points", [], |row| {
-                                row.get(0)
-                            })?;
-                        assert_eq!(count, end as i64);
-                        let inline = inline_rows(&read)?;
-                        let (file_count, bytes) = files(&root.path().join(".seex/data"))?;
-                        let (catalog_bytes, wal_bytes) = catalog_bytes(root.path());
-                        println!(
-                            "inline_commit,keys={keys},limit={limit},batch={batch},rows={end},inline={inline},files={file_count},bytes={bytes},catalog_bytes={catalog_bytes},wal_bytes={wal_bytes},append_ns={append_ns}"
-                        );
-                    }
-                    let flush = Instant::now();
-                    store.flush_metric_points()?;
-                    let flush_ns = flush.elapsed().as_nanos();
-                    let read = open_existing_native_connection_with_config(config)?;
-                    let (count, sum): (i64, f64) = read.query_row(
-                        "SELECT count(*), sum(value_f64) FROM dl.metric_points",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )?;
-                    assert_eq!((count, sum), (16384, 16384.0));
-                    assert_eq!(inline_rows(&read)?, 0);
-                    let (file_count, bytes) = files(&root.path().join(".seex/data"))?;
-                    let (catalog_bytes, wal_bytes) = catalog_bytes(root.path());
-                    println!(
-                        "inline_final,keys={keys},limit={limit},batch={batch},files={file_count},bytes={bytes},catalog_bytes={catalog_bytes},wal_bytes={wal_bytes},flush_ns={flush_ns}"
-                    );
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[ignore = "diagnostic: observe cached writer after another connection flushes"]
-    fn cached_writer_after_external_inline_flush() -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None);
-        let cached = open_native_connection_with_config(config.clone())?;
-        let insert = "INSERT INTO dl.metric_points VALUES
-            ('probe-run', 'loss', 'loss', 0, now(), 1.0, now())";
-        cached.execute_batch(insert)?;
-        let before: i64 = cached.query_row("SELECT count(*) FROM dl.metric_points", [], |row| {
-            row.get(0)
-        })?;
-        assert_eq!(before, 1);
-        let external = open_existing_writer_connection_with_config(config.clone())?;
-        external.execute_batch(
-            "CALL ducklake_flush_inlined_data('dl', table_name => 'metric_points');",
-        )?;
-        drop(external);
-        // Failure here is diagnostic evidence, not an accepted production fallback.
-        let read = cached.query_row("SELECT count(*) FROM dl.metric_points", [], |row| {
-            row.get::<_, i64>(0)
-        });
-        eprintln!("cached_writer_after_flush_read={read:?}");
-        if let Ok(count) = read {
-            assert_eq!(count, 1);
-        }
-        let append = cached.execute_batch(insert);
-        eprintln!("cached_writer_after_flush_append={append:?}");
-        let expected = if append.is_ok() { 2 } else { 1 };
-        drop(cached);
-        let fresh = open_existing_writer_connection_with_config(config.clone())?;
-        let fresh_count: i64 =
-            fresh.query_row("SELECT count(*) FROM dl.metric_points", [], |row| {
-                row.get(0)
-            })?;
-        assert_eq!(fresh_count, expected);
-        drop(fresh);
-        let reopened_reader = open_existing_native_connection_with_config(config)?;
-        let reader_count: i64 =
-            reopened_reader.query_row("SELECT count(*) FROM dl.metric_points", [], |row| {
-                row.get(0)
-            })?;
-        assert_eq!(reader_count, expected);
-        Ok(())
-    }
-
-    #[test]
     fn older_stores_are_rejected_by_readers_and_writers() -> Result<(), Box<dyn std::error::Error>>
     {
         for version in [1, 2, 3, 4] {
             let root = tempfile::tempdir()?;
-            let config = NativeStorageConfig::duckdb(root.path(), None, None);
+            let config = NativeStorageConfig::new(root.path(), None, None);
             let connection = open_native_connection_with_config(config.clone())?;
             connection.execute(
                 "UPDATE seex_storage_metadata SET value = ? WHERE key = 'format_version'",
@@ -1001,7 +481,7 @@ mod tests {
     #[test]
     fn writer_open_skips_flush_without_pending_marker() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
-        let config = NativeStorageConfig::duckdb(root.path(), None, None);
+        let config = NativeStorageConfig::new(root.path(), None, None);
         drop(open_native_connection_with_config(config.clone())?);
         let metric_points_path = config.data_path.join("main").join("metric_points");
         std::fs::create_dir_all(metric_points_path.parent().expect("metric_points parent"))?;
@@ -1012,79 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn local_readers_share_only_live_matching_database_handles()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn concurrent_readers_do_not_share_temporary_tables() -> Result<(), StorageError> {
         let root = tempfile::tempdir()?;
-        let config = || NativeStorageConfig::duckdb(root.path(), None, None);
-        drop(open_native_connection_with_config(config())?);
-
-        let (first, first_owner) = open_shared_existing_local_connection_with_config(config())?;
-        first.execute_batch(
-            "CREATE TABLE memory.shared_reader_probe(value INTEGER);\
-             INSERT INTO memory.shared_reader_probe VALUES (1);",
-        )?;
-        let (second, second_owner) = open_shared_existing_local_connection_with_config(config())?;
-        let shared_count: i64 = second.query_row(
-            "SELECT count(*) FROM memory.shared_reader_probe",
-            [],
-            |row| row.get(0),
-        )?;
-        assert_eq!(shared_count, 1);
-
-        drop((first, first_owner, second, second_owner));
-        let (fresh, _fresh_owner) = open_shared_existing_local_connection_with_config(config())?;
-        let fresh_query = fresh.query_row(
-            "SELECT count(*) FROM memory.shared_reader_probe",
-            [],
-            |row| row.get::<_, i64>(0),
-        );
-        assert!(
-            fresh_query.is_err(),
-            "expired host database must not be reused"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn local_shared_readers_disable_external_file_cache_without_changing_normal_connections()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let config = || NativeStorageConfig::duckdb(root.path(), None, None);
-        let writer = open_native_connection_with_config(config())?;
-        let writer_cache_enabled: bool = writer.query_row(
-            "SELECT current_setting('enable_external_file_cache')",
-            [],
-            |row| row.get(0),
-        )?;
-        assert!(writer_cache_enabled);
-        writer.execute_batch(
-            "INSERT INTO dl.metric_points
-                 SELECT 'run', 'metric', 'metric', range, now(), range::DOUBLE, now()
-                 FROM range(9000);",
-        )?;
-        drop(writer);
-
-        let (reader, _owner) = open_shared_existing_local_connection_with_config(config())?;
-        let reader_cache_enabled: bool = reader.query_row(
-            "SELECT current_setting('enable_external_file_cache')",
-            [],
-            |row| row.get(0),
-        )?;
-        assert!(!reader_cache_enabled);
-        for _ in 0..2 {
-            let point_count: i64 = reader.query_row(
-                "SELECT count(*) FROM dl.metric_points WHERE metric_key = 'metric'",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(point_count, 9000);
-            let cached_files: i64 = reader.query_row(
-                "SELECT count(*) FROM duckdb_external_file_cache()",
-                [],
-                |row| row.get(0),
-            )?;
-            assert_eq!(cached_files, 0);
-        }
+        let config = NativeStorageConfig::new(root.path(), None, None);
+        drop(open_native_connection_with_config(config.clone())?);
+        let first = open_existing_native_connection_with_config(config.clone())?;
+        let second = open_existing_native_connection_with_config(config)?;
+        first.execute_batch("CREATE TABLE memory.session_data(value INTEGER);")?;
+        second.execute_batch("CREATE TABLE memory.session_data(value INTEGER);")?;
         Ok(())
     }
 
@@ -1092,13 +507,19 @@ mod tests {
     fn attach_ducklake_sanitizes_storage_error_paths() -> Result<(), Box<dyn std::error::Error>> {
         let root_path =
             std::env::temp_dir().join(format!("seex-bootstrap-{}", uuid::Uuid::new_v4()));
-        let catalog_path = root_path.join("private").join("catalog.ducklake");
+        let catalog_path = root_path.join("private").join("catalog.sqlite");
         let data_path = root_path.join("secret-data");
         std::fs::create_dir_all(&catalog_path)?;
         std::fs::create_dir_all(&data_path)?;
         let connection = open_duckdb_connection()?;
 
-        let error = attach_ducklake(&connection, &catalog_path, &data_path).unwrap_err();
+        let error = attach_ducklake(
+            &connection,
+            &catalog_path,
+            &data_path,
+            NativeConnectionMode::Write,
+        )
+        .unwrap_err();
         let message = error.to_string();
 
         assert!(
@@ -1110,7 +531,7 @@ mod tests {
             "expected operation in error message, got {message}",
         );
         assert!(
-            message.contains("catalog.ducklake") && message.contains("secret-data"),
+            message.contains("catalog.sqlite") && message.contains("secret-data"),
             "expected storage basenames in error message, got {message}",
         );
         assert!(
@@ -1122,50 +543,22 @@ mod tests {
     }
 
     #[test]
-    fn catalog_adapter_uses_duckdb_default_catalog_filename() {
-        let adapter = CatalogAdapter::duckdb();
-
-        assert_eq!(adapter.default_catalog_filename, "catalog.ducklake");
-    }
-
-    #[test]
-    fn catalog_adapter_builds_ducklake_attach_statement() {
-        let adapter = CatalogAdapter::duckdb();
-        let statement = adapter.attach_ducklake_statement(
-            Path::new("catalog.ducklake"),
-            Path::new("data"),
-            NativeConnectionMode::Write,
-        );
-        let read_only = adapter.attach_ducklake_statement(
-            Path::new("catalog.ducklake"),
-            Path::new("data"),
-            NativeConnectionMode::ReadOnly,
-        );
-
-        assert!(statement.contains("ATTACH 'catalog.ducklake' AS dl"));
-        assert!(statement.contains("TYPE ducklake"));
-        assert!(statement.contains("DATA_PATH 'data'"));
-        assert!(statement.contains("OVERRIDE_DATA_PATH true"));
-        assert!(statement.contains("METADATA_CATALOG 'seex_catalog'"));
-        assert!(!statement.contains("READ_ONLY"));
-        assert!(read_only.contains("READ_ONLY"));
-        assert!(!read_only.contains("METADATA_PARAMETERS"));
-    }
-
-    #[test]
     fn sqlite_attach_options_separate_writer_and_reader_capabilities() {
-        let adapter = CatalogAdapter::sqlite();
-        let writer = adapter.attach_ducklake_statement(
+        let writer = attach_ducklake_statement(
             Path::new("catalog.sqlite"),
             Path::new("data"),
             NativeConnectionMode::Write,
         );
-        let reader = adapter.attach_ducklake_statement(
+        let reader = attach_ducklake_statement(
             Path::new("catalog.sqlite"),
             Path::new("data"),
             NativeConnectionMode::ReadOnly,
         );
 
+        assert!(writer.contains("ATTACH 'ducklake:sqlite:catalog.sqlite' AS dl"));
+        assert!(writer.contains("DATA_PATH 'data'"));
+        assert!(writer.contains("OVERRIDE_DATA_PATH true"));
+        assert!(writer.contains("METADATA_CATALOG 'seex_catalog'"));
         assert!(writer.contains("'busy_timeout': '30000'"));
         assert!(writer.contains("'journal_mode': 'WAL'"));
         assert!(!writer.contains("READ_ONLY"));
@@ -1200,7 +593,7 @@ mod tests {
             sql_string_literal(&catalog_uri),
             sql_string_literal(data_path.to_string_lossy().as_ref()),
         ))?;
-        setup_catalog_adapter(&connection, CatalogBackend::Sqlite, &catalog_path)?;
+        connection.execute_batch("USE seex_catalog;")?;
         initialize_storage_tables(&connection)?;
         Ok(())
     }
@@ -1210,9 +603,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let new_root = tempfile::tempdir()?;
         let new_catalog_path = new_root.path().join(".seex/catalog.sqlite");
-        let new_config = || {
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, new_root.path(), None, None)
-        };
+        let new_config = || NativeStorageConfig::new(new_root.path(), None, None);
 
         drop(open_native_connection_with_config(new_config())?);
         assert_eq!(sqlite_journal_mode(&new_catalog_path)?, "wal");
@@ -1234,14 +625,7 @@ mod tests {
         let legacy_catalog_path = legacy_root.path().join(".seex/catalog.sqlite");
         create_legacy_sqlite_catalog(legacy_root.path())?;
         assert_eq!(sqlite_journal_mode(&legacy_catalog_path)?, "delete");
-        let legacy_config = || {
-            NativeStorageConfig::with_backend(
-                CatalogBackend::Sqlite,
-                legacy_root.path(),
-                None,
-                None,
-            )
-        };
+        let legacy_config = || NativeStorageConfig::new(legacy_root.path(), None, None);
         let legacy_reader = open_existing_native_connection_with_config(legacy_config())?;
         let project_count: i64 = legacy_reader.query_row(
             "SELECT count(*) FROM seex_catalog.seex_projects",
@@ -1275,7 +659,7 @@ mod tests {
         drop(connection);
         let absolute_root = std::fs::canonicalize(&relative_root)?;
 
-        let connection = open_existing_native_connection_with_config(NativeStorageConfig::duckdb(
+        let connection = open_existing_native_connection_with_config(NativeStorageConfig::new(
             &absolute_root,
             None,
             None,

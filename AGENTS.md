@@ -1,72 +1,59 @@
-## Stack
+# Seex
 
-- Python package backed by Rust/PyO3, built with `maturin`.
-- Virtual Cargo workspace: edition 2024 crates under `crates/`; the PyO3
-  `cdylib` source is under `crates/seex-python/src/`.
-- Python package source: `python/seex/`; tests under `tests/`.
-- Architecture references: `docs/native-storage-boundary.md` and
-  `docs/crate-boundaries.md`; roadmap: `docs/ROADMAP.md`.
+Seex records local training runs and compares their curves in the desktop Viewer.
+Start with the workflow that needs to change. Reproduce performance issues on
+that workflow before adding complexity for scale.
 
-## Must Always
+## Working with agents
 
-- Declare the files you will edit before changing code. Keep normal tasks to <=5 files and <=200 changed lines unless the user expands scope.
-- Use the root `rust-toolchain.toml` as the single Rust toolchain source for local development and CI; update it deliberately when upgrading Rust.
-- Preserve the native storage boundaries described in `docs/native-storage-boundary.md`.
-- Keep the first-release native store local: SQLite WAL catalog and DuckLake-managed local data; reject legacy DuckDB catalog and remote (URI) data paths at public entry points, with no object-storage configuration surface.
-- Native v5 is append-only: preserve repeated Step observations, never select LWW winners or use physical position as a persisted order. Summaries count all observations; reject older stores without migration. See `docs/adr/0019-append-only-metric-observations.md`.
-- Keep Python code typed; update `python/seex/_seex.pyi` when exposing new Python API from Rust.
-- Type-check all Python code under `python/`, `scripts/`, and `tests/`; keep suppressions narrow and inline for deliberate type-contract violations.
-- Add or update tests for new behavior. Rust logic should have Rust tests where possible; Python-facing behavior should have `pytest` coverage.
-- Run the relevant verification commands after edits and report any command you could not run.
-- Match performance verification to risk. Run a performance comparison only when a
-  change can affect a measured hot path, and select only the affected boundary.
-- Performance comparisons use one bounded A-B-B-A workload. Timing and throughput
-  captures contain ten internally calibrated samples of at least 25 ms each;
-  the complete workload must finish within 120 seconds.
-- Acceptance tests are the only blocking verification type. Benchmarks emit
-  measurements, performance comparisons classify observations, and profiles or
-  stress workloads diagnose behavior; none of the latter three block a commit.
-- Update this file in the same change when project conventions or required commands change.
+The lead is **Codex + Persistent**. Reuse the current lead. To start one in a
+new checkout use `scripts/agent lead`, then `hc attach seex-lead`. Configure a
+Persistent-capable Codex model locally. Herdr Core's `--keep` adds recovery;
+it is not the reasoning mode.
 
-## Must Never
+Handle straightforward tasks directly. For independent work the lead chooses
+**Codex + GPT**, **Claude Code + Claude**, or **Pi + DeepSeek Flash** per task.
+Use Herdr Core (`hc --skill`, `hc templates`). Without a matching template,
+examples from the lead terminal are:
 
-- Do not edit generated build artifacts in `dist/`, `target/`, `seex.egg-info/`, `__pycache__/`, or `.pytest_cache/`.
-- Do not commit secrets, `.env` files, local database files, or local object-storage data.
-- Do not bypass failing checks by weakening lint/type/test configuration without explicit approval.
-- Do not introduce broad refactors while implementing a narrow roadmap phase.
-- Do not push, force-push, reset, or delete user changes unless explicitly asked.
+```sh
+scripts/agent review codex auto/gpt-6.2-sol 'Review the Reader diff. Read-only.'
+scripts/agent docs claude sonnet 'Update the quickstart in README.md only.'
+scripts/agent query pi magpie/opencode-go/deepseek-v4.1-flash 'Trace chart reads. Read-only.'
+```
 
-## Boundaries
+Use locally available model IDs. Workers share the checkout; give each a
+separate scope. Continue local work, then `hc wait --children all`. Review
+reports and diffs, integrate and test on the lead. Close only your own workers
+with `hc kill ID` then `hc rm ID`. Herdr is not needed to build or test Seex.
 
-- Ask first before adding runtime dependencies, changing the public Python API shape, altering package metadata, or changing CI/release behavior.
-- Prefer small roadmap-aligned phases from `docs/ROADMAP.md`; one feature/fix should be independently reviewable.
-- Treat DuckLake as a required native dependency, but keep the Parquet schema as the product compatibility boundary.
+## Project map
 
-## Commands
+- `crates/seex` owns the Rust SDK, reporting, storage and Reader.
+- `crates/seex-python` binds the SDK with PyO3. Keep `python/seex/_seex.pyi`
+  in sync with Python-facing changes.
+- `crates/seex-app` owns the macOS GPUI Viewer. `crates/seex-plot` owns geometry.
+- [Storage](docs/native-storage-boundary.md) and [crate boundaries](docs/crate-boundaries.md)
+  describe the current design. The [roadmap](docs/ROADMAP.md) covers product priorities.
 
-- Rust type-check: `cargo check`
-- Rust tests: `cargo test --release` (debug DuckDB builds abort on DuckLake teardown; see `docs/reference/duckdb-2.0-upgrade.md`)
-- Python format: `uv run --group linting ruff format --check python scripts tests`
-- Python lint: `uv run --group linting ruff check python scripts tests`
-- Python type-check: `uv run pyright`
-- Python tests: `uv run pytest`
-- Performance comparison: `python scripts/performance_gate.py run --manifest <candidate.json> --output <result.json>`
-- Develop install: `uv run maturin develop --uv`
-- Wheel build: `uv run maturin build --out dist`
+## Data contracts
 
-## Definition of Done
+Native v5 uses a local SQLite WAL catalog and DuckLake-managed data. Reject
+older stores on open. Each repeated Step is a separate observation and counts
+in summaries. One writer owns a Run. Enqueueing a report and persisting it
+are distinct events. See [ADR 0019](docs/adr/0019-append-only-metric-observations.md).
 
-- Edited files stayed within the declared scope or scope expansion was explained.
-- Relevant type-check, lint, test, and build commands pass, or failures are documented with exact blockers.
-- New code follows the existing module layout and does not add unrelated abstractions.
-- The diff is small enough to explain line by line.
+## Development
 
-## Skills
+Use the pinned `rust-toolchain.toml` and `uv sync --group testing-extra --group linting`.
+Run native tests in release mode because debug DuckDB aborts on DuckLake teardown.
 
-- Python code writing, reviewing, testing, or refactoring -> use `.agents/skills/python-best-practices/`.
-- Rust code writing, reviewing, testing, or refactoring -> use `.agents/skills/rust-best-practices/`.
-- GPUI application code, actions/keybindings, async tasks, contexts, elements,
-  focus, layout, element IDs, or GPUI tests -> use `.agents/skills/gpui/`.
-- Domain terminology, ubiquitous language, glossary, or ADR maintenance -> use `.agents/skills/domain-modeling/`.
-- Vibe coding workflow, AI coding constraints, scope lock, verification gates, or contract maintenance -> use `.agents/skills/reform/`.
-- Architecture grilling, ADRs, glossary, or plan hardening -> use `.agents/skills/grill-with-docs/`.
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --release --workspace --all-features
+uv run --group linting ruff format --check python scripts tests
+uv run --group linting ruff check python scripts tests
+uv run pyright
+uv run pytest
+```

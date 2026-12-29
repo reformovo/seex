@@ -1,52 +1,31 @@
-# Catalog Application Tables
+# Catalog application tables
 
-Seex stores small control-plane and query-index state in catalog application
-tables. These tables are not Parquet compatibility contracts and are not
-DuckLake logical data tables.
+Seex stores these tables in the local SQLite catalog alongside DuckLake
+metadata. They are **not** DuckLake logical data tables or part of the
+[Parquet schema](parquet-schema-contract.md). The authoritative definitions
+and format checks are in [bootstrap.rs](../crates/seex/src/storage/bootstrap.rs).
 
-The table names are prefixed with `seex_` because they are owned by Seex.
-V3 keeps the names stable but stops addressing them through DuckLake's internal
-metadata alias. Backend-specific qualification belongs in the native catalog
-adapter, not in query/write call sites. The tables live in the same catalog
-database file as DuckLake metadata for local DuckDB and SQLite backends.
+| Table | Identity | Contents |
+| --- | --- | --- |
+| `seex_projects` | `project_id` | Name and creation time. |
+| `seex_runs` | `run_id` | Project ID, name, status, creation and start times, nullable finish time. Status is `running`, `finished` or `failed`. |
+| `seex_metric_keys` | `metric_key` | Store-wide key dictionary. A key need not occur in every Run. |
+| `seex_series_directory` | `run_id, metric_key` | `pending` or `published`. Run-specific discovery lists published pairs only. |
+| `seex_metric_aggregates` | `run_id, metric_key` | Derived whole-series summaries for terminal Runs. |
+| `seex_storage_metadata` | `key` | Integer values including `format_version` (5) and `flush_pending` (0 or 1). |
 
-## `seex_projects`
+Run IDs are unique across the store. A Project-scoped lookup checks the
+Run's owner; `project_id` is not duplicated in metric-point Parquet.
+The series directory records actual pairs, not the Cartesian product of Runs
+and keys. [Writer recovery](native-storage-boundary.md) reconciles interrupted
+publication and pending flushes.
 
-Projects are lightweight namespaces for related runs.
+## Summaries
 
-| Column | Type | Required | Contract |
-| --- | --- | --- | --- |
-| `project_id` | string | yes | Stable project identity. |
-| `name` | string | yes | User-facing project name. |
-| `created_at` | timestamp | yes | Project creation timestamp. |
-
-## `seex_runs`
-
-Runs carry lifecycle state and project ownership. Project-scoped queries and
-exports use `seex_runs(project_id)` rather than denormalizing `project_id`
-into metric-point Parquet.
-
-| Column | Type | Required | Contract |
-| --- | --- | --- | --- |
-| `run_id` | string | yes | Stable run identity. |
-| `project_id` | string | yes | Owning project identity. |
-| `name` | string | yes | User-facing run name. |
-| `status` | string | yes | One of `running`, `finished`, or `failed`. |
-| `created_at` | timestamp | yes | Run record creation timestamp. |
-| `started_at` | timestamp | yes | Training start timestamp. |
-| `finished_at` | timestamp | no | Terminal lifecycle timestamp. |
-
-## `seex_metric_aggregates`
-
-Metric aggregates are derived query-index state over all persisted observations.
-They may be repaired or rebuilt from persisted `metric_points`.
-
-| Column | Type | Required | Contract |
-| --- | --- | --- | --- |
-| `run_id` | string | yes | Owning run identity. |
-| `metric_key` | string | yes | User-facing metric key. |
-| `effective_count` | uint64 | yes | Count of all observations, including repeated Steps; legacy column name retained. |
-| `last_step` | int64 | yes | Highest observed Step. |
-| `last_value_f64` | float64 | yes | An observed value at `last_step`; choice among equal-Step observations is unspecified. |
-| `min_value_f64` | float64 | yes | Minimum observed value. |
-| `max_value_f64` | float64 | yes | Maximum observed value. |
+Running Runs use committed `metric_points`. Terminal summaries are rebuilt
+from observations, not chart samples. `effective_count` is the historical
+column name for the total observation count. `min_value_f64` and
+`max_value_f64` are extrema. `last_step` is the maximum Step, and
+`last_value_f64` is an observation at that Step. Equal-Step order is not
+stored. For scalar aggregates SQLite cannot represent, the writer substitutes
+0.0 for non-finite results without changing the underlying facts.

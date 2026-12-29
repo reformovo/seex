@@ -2,43 +2,33 @@
 mod tests {
     use std::error::Error;
 
-    use crate::ducklake_test_support::{
-        TestDataset, attach_ducklake, initialize_test_storage_tables, seed_test_storage_data,
-    };
-    use crate::engine::query::NativeQueryStore;
-    use crate::engine::write::NativeWriteStore;
     use crate::model::metric::{MetricKey, Step};
     use crate::model::run::RunId;
     use crate::model::types::ProjectId;
+    use crate::storage::ProjectMetricReader;
+    use crate::storage::bootstrap::open_native_connection;
+    use crate::storage::write::NativeWriteStore;
 
     const PROJECT_ID: &str = "project-1";
     const PROJECT_NAME: &str = "local training";
 
     struct BehaviorDataset {
-        _dataset: TestDataset,
         connection: duckdb::Connection,
-    }
-
-    impl BehaviorDataset {
-        fn connection(&self) -> &duckdb::Connection {
-            &self.connection
-        }
+        _root: tempfile::TempDir,
     }
 
     fn open_behavior_dataset() -> Result<BehaviorDataset, Box<dyn Error>> {
-        let dataset = TestDataset::new()?;
-        let connection = duckdb::Connection::open_in_memory()?;
-        attach_ducklake(&connection, &dataset)?;
-        initialize_test_storage_tables(&connection)?;
+        let root = tempfile::tempdir()?;
+        let connection = open_native_connection(root.path())?;
         Ok(BehaviorDataset {
-            _dataset: dataset,
             connection,
+            _root: root,
         })
     }
 
     fn open_project_dataset() -> Result<BehaviorDataset, Box<dyn Error>> {
         let dataset = open_behavior_dataset()?;
-        insert_project(dataset.connection())?;
+        insert_project(&dataset.connection)?;
         Ok(dataset)
     }
 
@@ -54,7 +44,7 @@ mod tests {
     fn ducklake_round_trips_seeded_storage_data() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_behavior_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
 
         // Then
         let project_count: i64 =
@@ -73,7 +63,17 @@ mod tests {
             (project_count, run_count, aggregate_count, point_count),
             (0, 0, 0, 0),
         );
-        seed_test_storage_data(connection)?;
+        connection.execute_batch(
+            "INSERT INTO seex_projects VALUES
+             ('project-1', 'local training', now());
+         INSERT INTO seex_runs VALUES
+             ('run-1', 'project-1', 'baseline', 'running', now(), now(), NULL);
+         INSERT INTO dl.metric_points VALUES
+             ('run-1', 'train/loss', 'train%2Floss', 0, now(), 0.25, now()),
+             ('run-1', 'train/loss', 'train%2Floss', 1, now(), 0.125, now());
+         INSERT INTO seex_metric_aggregates VALUES
+             ('run-1', 'train/loss', 2, 1, 0.125, 0.125, 0.25);",
+        )?;
 
         let metric_total: f64 = connection.query_row(
             "SELECT sum(value_f64)
@@ -91,7 +91,7 @@ mod tests {
     fn create_run_persists_generated_and_user_supplied_ids() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
 
@@ -116,7 +116,7 @@ mod tests {
     fn create_run_requires_explicit_resume_for_existing_run_id() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run_id = RunId::from_string("run-user-1");
@@ -142,7 +142,7 @@ mod tests {
     fn log_metric_at_step_stores_explicit_steps() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
@@ -181,7 +181,7 @@ mod tests {
     fn log_metric_at_step_stores_ingested_at_for_metric_points() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
@@ -209,9 +209,9 @@ mod tests {
     fn query_metric_preserves_duplicate_step_observations() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
         let metric_key = MetricKey::from_string("train/loss");
@@ -220,10 +220,18 @@ mod tests {
         store.log_metric_at_step(&run.run_id, &metric_key, Step::new(1), 0.0625)?;
 
         // When
-        let effective = query.query_metric_effective(&run.run_id, &metric_key)?;
+        let points = query
+            .query_metric(
+                &run.run_id,
+                &metric_key,
+                None,
+                None,
+                crate::MAX_CHART_POINTS,
+            )?
+            .points;
 
         // Then
-        let values: Vec<(i64, f64)> = effective
+        let values: Vec<(i64, f64)> = points
             .iter()
             .map(|point| (point.step.value(), point.value_f64))
             .collect();
@@ -244,12 +252,12 @@ mod tests {
     }
 
     #[test]
-    fn query_metric_filters_effective_series_by_step_range() -> Result<(), Box<dyn Error>> {
+    fn query_metric_filters_observations_by_step_range() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
         let metric_key = MetricKey::from_string("train/loss");
@@ -260,13 +268,15 @@ mod tests {
         store.log_metric_at_step(&run.run_id, &metric_key, Step::new(3), 0.03125)?;
 
         // When
-        let points = query.query_metric(
-            &run.run_id,
-            &metric_key,
-            Some(Step::new(1)),
-            Some(Step::new(2)),
-            None,
-        )?;
+        let points = query
+            .query_metric(
+                &run.run_id,
+                &metric_key,
+                Some(Step::new(1)),
+                Some(Step::new(2)),
+                crate::MAX_CHART_POINTS,
+            )?
+            .points;
 
         // Then
         let values: Vec<(i64, f64)> = points
@@ -286,9 +296,9 @@ mod tests {
     {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
         let metric_key = MetricKey::from_string("train/loss");
@@ -296,7 +306,9 @@ mod tests {
         store.log_metric_at_step(&run.run_id, &metric_key, Step::new(1), 0.125)?;
 
         // When
-        let points = query.query_metric(&run.run_id, &metric_key, None, None, Some(2))?;
+        let points = query
+            .query_metric(&run.run_id, &metric_key, None, None, 2)?
+            .points;
 
         // Then
         let values: Vec<(i64, f64)> = points
@@ -308,15 +320,12 @@ mod tests {
     }
 
     #[test]
-    fn query_metric_downsamples_long_series_with_duckdb_lttb() -> Result<(), Box<dyn Error>> {
+    fn query_metric_preserves_exact_endpoints_near_max_step() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_behavior_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         connection.execute_batch(
-            "CREATE MACRO lttb(x, y, n) AS [
-                 list({x: x::DOUBLE, y: y} ORDER BY x)[1],
-                 list({x: x::DOUBLE, y: y} ORDER BY x)[len(list({x: x, y: y} ORDER BY x))]];
-             INSERT INTO seex_projects VALUES ('project-1', 'local training', now());
+            "INSERT INTO seex_projects VALUES ('project-1', 'local training', now());
              INSERT INTO seex_runs VALUES
                  ('run-1', 'project-1', 'metrics', 'running', now(), now(), NULL);
              INSERT INTO dl.metric_points VALUES
@@ -325,12 +334,12 @@ mod tests {
                  ('run-1', 'train/loss', 'train%2Floss', 9223372036854775806, now(), 0.125, now()),
                  ('run-1', 'train/loss', 'train%2Floss', 9223372036854775807, now(), 0.0625, now());",
         )?;
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let run_id = RunId::from_string("run-1");
         let metric_key = MetricKey::from_string("train/loss");
 
         // When
-        let result = query.query_metric_with_metadata(&run_id, &metric_key, None, None, Some(2))?;
+        let result = query.query_metric(&run_id, &metric_key, None, None, 2)?;
 
         // Then
         let values: Vec<(i64, f64)> = result
@@ -345,36 +354,12 @@ mod tests {
     }
 
     #[test]
-    fn query_metric_rejects_max_points_below_two() -> Result<(), Box<dyn Error>> {
-        let dataset = open_project_dataset()?;
-        let query = NativeQueryStore::from_duckdb(dataset.connection());
-        let error = query
-            .query_metric(
-                &RunId::from_string("run-1"),
-                &MetricKey::from_string("train/loss"),
-                None,
-                None,
-                Some(1),
-            )
-            .unwrap_err();
-
-        assert!(
-            matches!(
-                error,
-                crate::engine::EngineError::MetricQueryMaxPointsTooSmall { max_points: 1 }
-            ),
-            "expected max-points validation error, got {error:?}",
-        );
-        Ok(())
-    }
-
-    #[test]
     fn metric_aggregate_tracks_all_observation_values() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
         let metric_key = MetricKey::from_string("train/loss");
@@ -400,9 +385,9 @@ mod tests {
     fn query_metric_summaries_returns_multi_run_comparison() -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run_a = store.create_run(&project_id, "a", Some(RunId::from_string("run-a")))?;
         let run_b = store.create_run(&project_id, "b", Some(RunId::from_string("run-b")))?;
@@ -445,9 +430,9 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         // Given
         let dataset = open_project_dataset()?;
-        let connection = dataset.connection();
+        let connection = &dataset.connection;
         let store = NativeWriteStore::new(connection);
-        let query = NativeQueryStore::from_duckdb(connection);
+        let query = ProjectMetricReader::new(connection);
         let project_id = ProjectId::from_string(PROJECT_ID);
         let run = store.create_run(&project_id, "metrics", Some(RunId::from_string("run-1")))?;
         let metric_key = MetricKey::from_string("train/loss");

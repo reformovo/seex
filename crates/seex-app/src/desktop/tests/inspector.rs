@@ -6,6 +6,44 @@ use crate::desktop::{ShowMetricInspector, ToggleBottomInspector, ToggleMetricSid
 use crate::domain::SourceAlias;
 
 #[gpui::test]
+fn removing_the_selected_metric_loads_the_new_inspector(cx: &mut TestAppContext) {
+    let (root, project, run) = fixture(2);
+    cx.executor().allow_parking();
+    let (window, mut cx) = open_viewer_with_configured_source(cx, root.path().to_owned());
+    let mut document = saved_workbench(
+        test_source_id().alias().clone(),
+        project,
+        vec![run],
+        "metric-0",
+    );
+    document.views[0].metrics.push("metric-1".to_owned());
+    window
+        .update(&mut cx, |viewer, _, cx| {
+            viewer.restore_toml_workbench(document, cx)
+        })
+        .unwrap();
+    let inspector_loaded = |metric: &'static str| {
+        move |viewer: &ViewerApp, cx: &App| {
+            let session = viewer.session_snapshot(cx);
+            let panel = &session.views.active().panels[0];
+            panel
+                .inspector
+                .as_ref()
+                .and_then(|s| s.runs.first())
+                .and_then(|r| r.summary.as_ref())
+                .is_some_and(|s| s.metric_key.as_str() == metric)
+        }
+    };
+    wait_for_viewer(window, &cx, inspector_loaded("metric-0"));
+    window
+        .update(&mut cx, |viewer, _, cx| {
+            viewer.remove_metric_panel(&MetricPanelId::from_string("metric-0"), cx);
+        })
+        .unwrap();
+    wait_for_viewer(window, &cx, inspector_loaded("metric-1"));
+}
+
+#[gpui::test]
 fn bottom_inspector_can_close_after_switching_to_an_empty_view(cx: &mut TestAppContext) {
     let (root, _, _) = fixture(1);
     cx.executor().allow_parking();
@@ -439,6 +477,17 @@ fn metric_click_opens_a_resizable_inspector_without_gesture_toggles(cx: &mut Tes
         .size
         .width;
     assert!(compact_metric_width < expanded_metric_width);
+    assert!(
+        window
+            .read_with(&cx, |viewer, cx| viewer
+                .session
+                .read(cx)
+                .semantic_snapshot()
+                .document
+                .layout
+                .metric_sidebar_compact)
+            .expect("the compact sidebar should be saved with the workbench")
+    );
     assert_eq!(
         window
             .read_with(&cx, |viewer, cx| viewer
@@ -559,6 +608,33 @@ fn inspector_table_contains_only_visible_runs(cx: &mut TestAppContext) {
             .as_ref()
             .is_some_and(|snapshot| snapshot.runs.len() == 4)
     });
+    window
+        .read_with(&cx, |viewer, cx| {
+            let session = viewer.session_snapshot(cx);
+            let panel = &session.views.active().panels[0];
+            assert!(panel.detail.is_none(), "short series need no second read");
+            let rows = inspector_rows(
+                panel,
+                panel.inspector.as_ref().unwrap(),
+                InspectorRowsContext {
+                    visible_runs: std::slice::from_ref(&second),
+                    selected: session
+                        .views
+                        .active()
+                        .navigation
+                        .brush()
+                        .map(|brush| brush.selected()),
+                    baseline: None,
+                    pinned: &[],
+                    locked_axis: Some(10.),
+                    hover_axis: Some(90.),
+                    sort: None,
+                },
+            );
+            assert_eq!(rows[0].locked, Some((0, 1.)));
+            assert_eq!(rows[0].hover, Some((100, 2.)));
+        })
+        .expect("viewer should remain open");
     let first_row = cx
         .debug_bounds(
             "inspector-row:run-0-with-a-very-long-identifier-that-requires-horizontal-scrolling",

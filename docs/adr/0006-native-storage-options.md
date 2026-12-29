@@ -1,7 +1,8 @@
 # ADR 0006: V2 Native Storage Options
 
 ## Status
-Accepted.
+Historical. [ADR 0018](0018-local-sqlite-multi-writer-store.md) supersedes
+the v2 backend and concurrency choices. See the [current storage options](../native-storage-boundary.md).
 
 ## Context
 V2 needs to turn the catalog/data boundary into an implementable native

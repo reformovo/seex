@@ -13,7 +13,7 @@ fn builder_overrides_project_storage_configuration() -> Result<(), Box<dyn std::
     fs::create_dir(root.path().join(".seex"))?;
     fs::write(
         root.path().join(".seex/config.toml"),
-        "schema_version = 1\ncatalog_backend = \"duckdb\"\n",
+        "schema_version = 1\ncatalog_backend = 'duckdb'\ndata_path = 's3://bucket/data'\n",
     )?;
     let catalog_path = root.path().join("explicit.sqlite");
     let data_path = root.path().join("explicit-data");
@@ -37,9 +37,55 @@ fn builder_overrides_project_storage_configuration() -> Result<(), Box<dyn std::
 #[test]
 fn builder_rejects_invalid_queue_capacity() {
     let root = tempfile::tempdir().expect("temporary root should be created");
-    let result = Client::builder(root.path()).metric_queue_capacity(0).open();
+    for invalid in [0, 1_048_577, usize::MAX] {
+        let result = Client::builder(root.path())
+            .metric_queue_capacity(invalid)
+            .open();
+        assert!(matches!(result, Err(Error::Configuration)));
+    }
+}
 
-    assert!(matches!(result, Err(Error::Configuration)));
+#[test]
+fn readers_and_writers_reject_legacy_or_remote_storage_before_open()
+-> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let client = || Client::builder(root.path());
+    let reader = || Reader::builder(root.path());
+    assert!(matches!(
+        client().catalog_backend(CatalogBackend::DuckDb).open(),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        reader().catalog_backend(CatalogBackend::DuckDb).open(),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        client().data_path("s3://bucket/data").open(),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        reader()
+            .catalog_path("https://example.com/catalog.sqlite")
+            .open(),
+        Err(Error::Configuration)
+    ));
+    assert!(matches!(
+        Reader::builder("s3://bucket/runs").open(),
+        Err(Error::Configuration)
+    ));
+    assert!(!root.path().join(".seex").exists());
+
+    fs::create_dir(root.path().join(".seex"))?;
+    for key in ["catalog_path", "data_path"] {
+        fs::write(
+            root.path().join(".seex/config.toml"),
+            format!("schema_version = 1\n{key} = 's3://bucket/data'\n"),
+        )?;
+        assert!(matches!(reader().open(), Err(Error::Configuration)));
+        assert!(matches!(client().open(), Err(Error::Configuration)));
+    }
+    assert!(!root.path().join(".seex/catalog.sqlite").exists());
+    Ok(())
 }
 
 #[test]

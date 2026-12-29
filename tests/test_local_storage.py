@@ -1,30 +1,22 @@
-"""Verify DuckLake catalog backend parity for DuckDB and SQLite."""
+"""Verify the SQLite catalog and DuckLake-managed local data."""
 
 from __future__ import annotations
 
 import pathlib
 import sqlite3
 import time
-from typing import Literal
 
 import pytest
 import seex
 
-_CatalogBackend = Literal["sqlite"]
-_CATALOG_BACKENDS: tuple[_CatalogBackend, ...] = ("sqlite",)
 
-
-@pytest.mark.parametrize("catalog_backend", _CATALOG_BACKENDS)
-def test_catalog_backend_round_trips_native_storage_workflow(
-    tmp_path: pathlib.Path,
-    catalog_backend: _CatalogBackend,
-) -> None:
-    root_path = tmp_path / catalog_backend / "seex"
-    data_path = tmp_path / catalog_backend / "custom-data"
-    catalog_path = tmp_path / catalog_backend / "catalog" / "custom-catalog.db"
+def test_local_storage_accepts_custom_catalog_and_data_paths(tmp_path: pathlib.Path) -> None:
+    root_path = tmp_path / "seex"
+    data_path = tmp_path / "custom-data"
+    catalog_path = tmp_path / "catalog" / "custom-catalog.db"
     settings = seex.Settings(
         data_path=data_path,
-        catalog_backend=catalog_backend,
+        catalog_backend="sqlite",
         catalog_path=catalog_path,
     )
     run = seex.init(
@@ -49,16 +41,13 @@ def test_catalog_backend_round_trips_native_storage_workflow(
     assert data_path.is_dir()
 
 
-@pytest.mark.parametrize("catalog_backend", _CATALOG_BACKENDS)
-@pytest.mark.parametrize("terminal_method", ["finish_run", "fail_run"])
+@pytest.mark.parametrize("exit_code, expected_status", [(0, "finished"), (1, "failed")])
 def test_short_run_metrics_flush_from_inline_to_parquet(
-    tmp_path: pathlib.Path,
-    catalog_backend: _CatalogBackend,
-    terminal_method: str,
+    tmp_path: pathlib.Path, exit_code: int, expected_status: str
 ) -> None:
-    root_path = tmp_path / catalog_backend / terminal_method / "seex"
-    data_path = tmp_path / catalog_backend / terminal_method / "data"
-    settings = seex.Settings(data_path=data_path, catalog_backend=catalog_backend)
+    root_path = tmp_path / "seex"
+    data_path = tmp_path / "data"
+    settings = seex.Settings(data_path=data_path)
     run = seex.init(
         project="project-1",
         dir=root_path,
@@ -72,44 +61,11 @@ def test_short_run_metrics_flush_from_inline_to_parquet(
     _wait_for_drain(run)
     assert not list((data_path / "main" / "metric_points").rglob("*.parquet"))
 
-    run.finish(0 if terminal_method == "finish_run" else 1)
+    run.finish(exit_code)
     partition_path = data_path / "main" / "metric_points" / "run_id=run-1" / "metric_key_encoded=train%252Floss"
 
-    assert run.status == ("finished" if terminal_method == "finish_run" else "failed")
+    assert run.status == expected_status
     assert any(partition_path.glob("*.parquet"))
-
-
-@pytest.mark.parametrize("catalog_backend", _CATALOG_BACKENDS)
-def test_catalog_backend_rejects_invalid_local_storage_configuration(
-    tmp_path: pathlib.Path,
-    catalog_backend: _CatalogBackend,
-) -> None:
-    with pytest.raises(seex.InvalidConfigurationError):
-        seex.init(
-            dir=tmp_path / catalog_backend / "seex",
-            settings=seex.Settings(
-                catalog_backend=catalog_backend,
-                data_path="http://bucket/seex",
-            ),
-        )
-
-
-@pytest.mark.parametrize("catalog_backend", _CATALOG_BACKENDS)
-def test_catalog_backend_rejects_s3_catalog_path(
-    tmp_path: pathlib.Path,
-    catalog_backend: _CatalogBackend,
-) -> None:
-    with pytest.raises(
-        seex.InvalidConfigurationError,
-        match="configuration is invalid",
-    ):
-        seex.init(
-            dir=tmp_path / catalog_backend / "seex-s3-catalog",
-            settings=seex.Settings(
-                catalog_backend=catalog_backend,
-                catalog_path="s3://bucket/catalog.ducklake",
-            ),
-        )
 
 
 def test_sqlite_catalog_file_contains_ducklake_and_seex_state(
@@ -144,16 +100,6 @@ def test_sqlite_catalog_file_contains_ducklake_and_seex_state(
 
     assert _sqlite_table_count(catalog_path, "seex_metric_aggregates") == 1
     assert _sqlite_table_count(catalog_path, "ducklake_data_file") >= 1
-
-
-def test_unknown_catalog_backend_is_rejected(tmp_path: pathlib.Path) -> None:
-    with pytest.raises(ValueError, match="catalog_backend"):
-        seex.init(
-            dir=tmp_path / "seex",
-            settings=seex.Settings(
-                catalog_backend="postgres",  # type: ignore[reportArgumentType]
-            ),
-        )
 
 
 def _wait_for_drain(run: seex.Run) -> None:

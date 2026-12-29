@@ -1,4 +1,4 @@
-//! Isolated P1 probe for concurrent SQLite-backed DuckLake writers.
+//! Concurrent local writers, reader consistency and recovery after process exit.
 
 use std::fs;
 use std::path::Path;
@@ -15,12 +15,12 @@ const POINTS: i64 = 32;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[test]
-fn p1_open_child() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(root) = std::env::var_os("SEEX_P1_OPEN_ROOT") else {
+fn open_child() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(root) = std::env::var_os("SEEX_TEST_OPEN_ROOT") else {
         return Ok(());
     };
     let root = Path::new(&root);
-    let index = std::env::var("SEEX_P1_OPEN_INDEX")?;
+    let index = std::env::var("SEEX_TEST_OPEN_INDEX")?;
     fs::write(root.join(format!("open-{index}.ready")), b"ready")?;
     wait_for(&root.join("open.go"))?;
     Client::builder(root)
@@ -41,9 +41,9 @@ fn four_processes_open_existing_sqlite_store() -> Result<(), Box<dyn std::error:
     for index in 0..WRITERS {
         children.0.push(
             Command::new(std::env::current_exe()?)
-                .args(["--exact", "p1_open_child"])
-                .env("SEEX_P1_OPEN_ROOT", root.path())
-                .env("SEEX_P1_OPEN_INDEX", index.to_string())
+                .args(["--exact", "open_child"])
+                .env("SEEX_TEST_OPEN_ROOT", root.path())
+                .env("SEEX_TEST_OPEN_INDEX", index.to_string())
                 .spawn()?,
         );
     }
@@ -58,18 +58,18 @@ fn four_processes_open_existing_sqlite_store() -> Result<(), Box<dyn std::error:
 }
 
 #[test]
-fn p1_writer_child() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(root) = std::env::var_os("SEEX_P1_PROBE_ROOT") else {
+fn writer_child() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(root) = std::env::var_os("SEEX_TEST_WRITER_ROOT") else {
         return Ok(());
     };
     let root = Path::new(&root);
-    let index: usize = std::env::var("SEEX_P1_PROBE_INDEX")?.parse()?;
+    let index: usize = std::env::var("SEEX_TEST_WRITER_INDEX")?.parse()?;
     let client = Client::builder(root)
         .catalog_backend(CatalogBackend::Sqlite)
         .open()?;
     fs::write(root.join(format!("writer-{index}.ready")), b"ready")?;
     wait_for(&root.join("writers.go"))?;
-    let run = client.start_run(RunOptions::new("p1-probe").id(format!("run-{index}")))?;
+    let run = client.start_run(RunOptions::new("concurrent-writers").id(format!("run-{index}")))?;
     for step in 0..POINTS {
         run.log_with(
             [("loss", index as f64 + step as f64)],
@@ -82,8 +82,8 @@ fn p1_writer_child() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
-fn p1_crash_child() -> Result<(), Box<dyn std::error::Error>> {
-    let Some(root) = std::env::var_os("SEEX_P1_CRASH_ROOT") else {
+fn crash_child() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(root) = std::env::var_os("SEEX_TEST_CRASH_ROOT") else {
         return Ok(());
     };
     let root = Path::new(&root);
@@ -91,7 +91,7 @@ fn p1_crash_child() -> Result<(), Box<dyn std::error::Error>> {
         .catalog_backend(CatalogBackend::Sqlite)
         .open()?;
     let run = client.start_run(
-        RunOptions::new("p1-crash")
+        RunOptions::new("interrupted-training")
             .id("crash-run")
             .resume(ResumePolicy::Never),
     )?;
@@ -132,7 +132,7 @@ fn simultaneous_writers_keep_reader_consistent() -> Result<(), Box<dyn std::erro
     let seed = Client::builder(root.path())
         .catalog_backend(CatalogBackend::Sqlite)
         .open()?;
-    seed.start_run(RunOptions::new("p1-probe").id("seed"))?
+    seed.start_run(RunOptions::new("concurrent-writers").id("seed"))?
         .finish()?;
     seed.shutdown()?;
 
@@ -140,9 +140,9 @@ fn simultaneous_writers_keep_reader_consistent() -> Result<(), Box<dyn std::erro
     for index in 0..WRITERS {
         children.0.push(
             Command::new(std::env::current_exe()?)
-                .args(["--exact", "p1_writer_child", "--nocapture"])
-                .env("SEEX_P1_PROBE_ROOT", root.path())
-                .env("SEEX_P1_PROBE_INDEX", index.to_string())
+                .args(["--exact", "writer_child", "--nocapture"])
+                .env("SEEX_TEST_WRITER_ROOT", root.path())
+                .env("SEEX_TEST_WRITER_INDEX", index.to_string())
                 .spawn()?,
         );
         let ready = root.path().join(format!("writer-{index}.ready"));
@@ -161,7 +161,7 @@ fn simultaneous_writers_keep_reader_consistent() -> Result<(), Box<dyn std::erro
         .catalog_backend(CatalogBackend::Sqlite)
         .open()?;
     fs::write(root.path().join("writers.go"), b"go")?;
-    let project = seex::ProjectId::from_string("p1-probe");
+    let project = seex::ProjectId::from_string("concurrent-writers");
     let query = MetricQuery::new(MetricRange::All(MetricAxis::Step), 1_024)?;
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -199,7 +199,7 @@ fn simultaneous_writers_keep_reader_consistent() -> Result<(), Box<dyn std::erro
         std::thread::sleep(Duration::from_millis(5));
     }
     for child in &mut children.0 {
-        assert!(child.wait()?.success(), "P1 writer child failed");
+        assert!(child.wait()?.success(), "writer child failed");
     }
     Ok(())
 }
@@ -208,8 +208,8 @@ fn simultaneous_writers_keep_reader_consistent() -> Result<(), Box<dyn std::erro
 fn crashed_writer_can_restart_and_finish_the_same_run() -> Result<(), Box<dyn std::error::Error>> {
     let root = tempfile::tempdir()?;
     let mut child = Command::new(std::env::current_exe()?)
-        .args(["--exact", "p1_crash_child", "--nocapture"])
-        .env("SEEX_P1_CRASH_ROOT", root.path())
+        .args(["--exact", "crash_child", "--nocapture"])
+        .env("SEEX_TEST_CRASH_ROOT", root.path())
         .spawn()?;
     wait_for(&root.path().join("crash.ready"))?;
     fs::write(root.path().join("crash.go"), b"go")?;
@@ -221,7 +221,7 @@ fn crashed_writer_can_restart_and_finish_the_same_run() -> Result<(), Box<dyn st
     let reader = Reader::builder(root.path())
         .catalog_backend(CatalogBackend::Sqlite)
         .open()?;
-    let project = seex::ProjectId::from_string("p1-crash");
+    let project = seex::ProjectId::from_string("interrupted-training");
     let run_id = seex::RunId::from_string("crash-run");
     let running = reader
         .run(&project, &run_id)?
@@ -235,7 +235,7 @@ fn crashed_writer_can_restart_and_finish_the_same_run() -> Result<(), Box<dyn st
         .catalog_backend(CatalogBackend::Sqlite)
         .open()?;
     let resumed = client.start_run(
-        RunOptions::new("p1-crash")
+        RunOptions::new("interrupted-training")
             .id("crash-run")
             .resume(ResumePolicy::Allow),
     )?;

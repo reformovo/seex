@@ -1,7 +1,9 @@
 # ADR 0012: Defer Remote Training Service
 
 ## Status
-Accepted.
+Remote training is still deferred. The release plan below is historical.
+[ADR 0018](0018-local-sqlite-multi-writer-store.md) now supports multiple
+local writers for different Runs, not a remote control service.
 
 ## Context
 `docs/drafts/remote-training-architecture-notes.md` describes a stable PulseOn

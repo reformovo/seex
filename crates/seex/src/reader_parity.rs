@@ -1,6 +1,4 @@
-use crate::storage::bootstrap::{
-    CatalogBackend, NativeStorageConfig, open_native_connection_with_config,
-};
+use crate::storage::bootstrap::{NativeStorageConfig, open_native_connection_with_config};
 use crate::storage::{MetricWrite, ProjectConnection};
 use crate::{
     Error, MAX_CHART_POINTS, MetricCoordinate, MetricKey, MetricQuery, MetricRange, Project,
@@ -95,7 +93,7 @@ impl Fixture {
     fn open_with_timestamp_order(decreasing: bool) -> Result<Self, Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;
         let connection = ProjectConnection::new(open_native_connection_with_config(
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, root.path(), None, None),
+            NativeStorageConfig::new(root.path(), None, None),
         )?);
         let created_at = crate::storage::time::current_timestamp("created_at")?;
         let project = Project {
@@ -152,6 +150,24 @@ impl Fixture {
         self.native
             .query_metric(&self.run_id, &MetricKey::from_string("loss"), &query)
     }
+}
+
+#[test]
+fn three_points_retain_the_largest_peak_between_endpoints() -> Result<(), Box<dyn std::error::Error>>
+{
+    let fixture = Fixture::open()?;
+    let series = fixture.query(MetricQuery::new(
+        MetricRange::All(crate::MetricAxis::Step),
+        3,
+    )?)?;
+    let points = series
+        .samples()
+        .iter()
+        .map(|sample| (sample.point.step.value(), sample.point.value_f64))
+        .collect::<Vec<_>>();
+    assert_eq!(series.source_count(), 10);
+    assert_eq!(points, [(0, 0.0), (4, 1000.0), (7, 7.0)]);
+    Ok(())
 }
 
 #[test]

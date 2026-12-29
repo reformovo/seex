@@ -29,36 +29,42 @@ Elapsed time control is visibly disabled. See the
 [0.1.0b7 release notes](docs/release-notes/0.1.0b7.md) for the full
 compatibility and performance limits.
 
-Quickstart:
+## Quickstart
 
 ```python
 import seex
 
 with seex.init(project="training", dir="runs", id="baseline") as run:
-    run.log({"train/loss": 0.25, "samples": 64}, step=0)
-    run.log({"train/loss": 0.125})  # Implicitly advances to step 1.
+    run.log({"train/loss": 0.25, "samples": 64})  # Step 0
+    run.log({"train/loss": 0.125})                # Step 1
 ```
 
-Reduced curve queries use the Seex-native LTTB selector. Summaries and reporting
-remain full-fidelity. Non-finite observations are filtered at the storage
-boundary, and `source_count` reports finite observations in range. Reduced reads
-require no external DuckDB extension.
+A successful log call queues the whole mapping; it does not wait for disk.
+Exiting the context drains the writer and finalizes the Run. Use another ID
+(or omit `id`) to repeat the example: a finished Run cannot be reopened for writing.
 
-The `seex` command only launches the native Viewer:
+Omitting `step` advances the Run's Step cursor. An explicit `step=7` does **not**
+advance it by default. Use `step=7, commit=True` to make the next implicit Step 8.
+Here `commit` controls the cursor, not persistence. Repeated Steps add observations.
 
-```console
-seex app runs
-```
+## Open the Viewer
 
-Launch an independently installed desktop app with `seex app`, optionally
-opening one project path with `seex app <project-path>`. The SDK wheel does not
-bundle the `seex-app` binary. On Apple Silicon macOS, install the Viewer and
-launch its app bundle with Homebrew:
+The Python wheel provides the `seex` launcher, not the Viewer. On Apple Silicon
+macOS, install the Viewer separately. From the directory containing `runs/`:
 
 ```console
 brew install reformovo/tap/seex-app
-open "$(brew --prefix seex-app)/Seex.app"
+seex app runs
 ```
+
+The argument selects where to load and save the workbench. On first launch,
+choose **File → Sources… → Add Sources…**, select the `runs` directory (not
+`runs/.seex`), check `training` and click **Save**. Select the `baseline` Run
+and choose `train/loss`. See [Viewer setup and workbenches](docs/viewer-workbench.md).
+
+The Reader samples long curves using native LTTB. Charts omit non-finite
+observations; `source_count` counts finite observations in range. The Inspector
+uses [whole-series summaries](docs/comparison-semantics.md), not sampled points.
 
 GitHub prereleases provide the ad-hoc-signed macOS ARM64 files
 `Seex-macos-aarch64.zip` and `Seex-macos-aarch64.zip.sha256`. After verifying
@@ -67,12 +73,10 @@ Apple-notarized and may require a one-time Gatekeeper approval. The Homebrew
 Formula builds the app bundle from source and also exposes `seex-app` on
 `PATH`; the Python wheel and Viewer remain separate artifacts.
 
-By default, Seex stores local state under `./.seex` and uses the
-`"uncategorized"` project. Pass `dir` and `project` explicitly when needed:
+## Local storage and Run lifecycle
 
-```python
-run = seex.init(project="training", dir="runs")
-```
+By default, Seex stores local state under `./.seex` and uses the
+`"uncategorized"` Project. The example uses `runs/.seex` and `"training"`.
 
 Use `resume=True` or `resume="allow"` to resume a matching active Run or create
 it when missing. `resume="must"` requires an explicit `id` and an existing
@@ -81,29 +85,25 @@ resumable Run. The default, `resume=None`, creates a new Run.
 Seex does not discover or migrate legacy `.pulseon` state. Existing legacy
 directories remain untouched; initialize a new `.seex` store instead.
 
-`Settings` configures `catalog_backend`, `catalog_path`, `data_path`, and
-`metric_queue_capacity`. This release accepts only the local SQLite catalog and
-a local `data_path`; remote `s3://` data and catalog paths are rejected when
-the native store opens, and no object-storage settings are accepted.
-
-Project-local storage settings can live in `./.seex/config.toml`. Relative
-`data_path` and `catalog_path` values in this file are resolved from the project
-root passed as `dir` to `seex.init(...)`:
+The store root, catalog and data must be local paths. For a **new** store,
+storage settings can live in `<dir>/.seex/config.toml`. Paths in that file are
+relative to `dir`, not to the hidden directory:
 
 ```toml
+schema_version = 1
 catalog_backend = "sqlite"
 data_path = "data"
 ```
 
-Explicit `Settings` values override values from `config.toml`:
+Explicit `Settings` override the file. Unlike paths in TOML, relative paths
+passed directly to the SDK start at the process working directory:
 
 ```python
-settings = seex.Settings(
-    catalog_backend="sqlite",
-    data_path="data",
-    metric_queue_capacity=65536,
-)
-run = seex.init(project="training", dir="runs", settings=settings)
+import seex
+
+settings = seex.Settings(data_path="experiment/data", metric_queue_capacity=65536)
+with seex.init(project="training", dir="experiment", settings=settings) as run:
+    run.log({"train/loss": 0.25})
 ```
 
 `run.finish()` marks the Run finished; a non-zero exit code marks it failed.
@@ -111,15 +111,17 @@ A normal context exit finishes the Run, while an exceptional exit marks it
 failed and preserves the original exception. Finalization drains accepted
 metrics and releases native writer resources.
 
-Architecture entry points:
+## Development
 
 - [Docs index](docs/README.md)
+- [Charts and comparisons](docs/comparison-semantics.md)
+- [Project map and checks](AGENTS.md)
 - [Native storage boundary](docs/native-storage-boundary.md)
 - [Glossary](docs/glossary.md)
 - [Roadmap](docs/ROADMAP.md)
 - [ADRs](docs/adr/)
 
-Runtime dependencies:
+## Runtime dependencies
 
 - DuckLake is installed and loaded by the native engine because it is required
   for native storage.

@@ -1,4 +1,3 @@
-use std::hint::black_box;
 use std::time::Duration;
 
 use crate::data::query::{
@@ -6,7 +5,6 @@ use crate::data::query::{
 };
 use crate::data::worker::{Generation, ReadRequest, ReadSnapshot, ReadWorker, recv_event_for_test};
 use crate::domain::DataSourceId;
-#[cfg(feature = "test-support")]
 use seex::EvidenceReason;
 use seex::ProjectId;
 use seex::{AlignmentViewport, Client, EvidenceCompleteness, LogOptions, MetricKey, RunOptions};
@@ -96,45 +94,6 @@ fn render_compaction_caps_dense_paths_by_logical_width() {
     );
 }
 
-#[cfg(feature = "test-support")]
-#[test]
-fn render_resource_snapshot_counts_retained_geometry() {
-    let snapshot = synthetic_snapshot(2, 10_002);
-    let viewport = detail_viewport(&snapshot, None, None).expect("snapshot should draw");
-    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(2_500.), px(800.)));
-    let mut adapter = ChartAdapter::default();
-    let runs = RenderRuns {
-        baseline: None,
-        emphasized: None,
-        visible: None,
-    };
-
-    adapter.prepare(
-        &snapshot,
-        1,
-        viewport,
-        bounds,
-        WindowAppearance::Light,
-        runs,
-    );
-    let first = adapter.resource_snapshot();
-    adapter.prepare(
-        &snapshot,
-        1,
-        viewport,
-        bounds,
-        WindowAppearance::Light,
-        runs,
-    );
-
-    assert_eq!(adapter.resource_snapshot(), first);
-    assert_eq!(first.projected_points, 20_004);
-    assert!(first.compacted_points <= 5_008);
-    assert_eq!(first.path_entries, 2);
-    assert!(first.path_vertices > first.compacted_points);
-}
-
-#[cfg(feature = "test-support")]
 #[test]
 fn partial_evidence_uses_solid_curve_geometry() {
     let mut snapshot = synthetic_snapshot(1, 100);
@@ -144,7 +103,7 @@ fn partial_evidence_uses_solid_curve_geometry() {
     let bounds = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(200.)));
     let mut adapter = ChartAdapter::default();
 
-    adapter.prepare(
+    let prepared = adapter.prepare(
         &snapshot,
         1,
         viewport,
@@ -157,8 +116,7 @@ fn partial_evidence_uses_solid_curve_geometry() {
         },
     );
 
-    let resources = adapter.resource_snapshot();
-    assert!(resources.path_vertices > resources.compacted_points);
+    assert_eq!(prepared.paths.len(), 1);
     assert_eq!(
         snapshot.series[0].completeness,
         EvidenceCompleteness::Partial
@@ -166,9 +124,8 @@ fn partial_evidence_uses_solid_curve_geometry() {
     assert_eq!(snapshot.series[0].reasons, [EvidenceReason::RunRunning]);
 }
 
-#[cfg(feature = "test-support")]
 #[test]
-fn removed_series_evict_projection_and_gpui_path_entries() {
+fn chart_keeps_paths_only_for_current_series() {
     let mut snapshot = synthetic_snapshot(2, 100);
     let viewport = detail_viewport(&snapshot, None, None).expect("snapshot should draw");
     let bounds = Bounds::new(point(px(0.), px(0.)), size(px(500.), px(200.)));
@@ -178,7 +135,7 @@ fn removed_series_evict_projection_and_gpui_path_entries() {
         emphasized: None,
         visible: None,
     };
-    adapter.prepare(
+    let prepared = adapter.prepare(
         &snapshot,
         1,
         viewport,
@@ -186,10 +143,14 @@ fn removed_series_evict_projection_and_gpui_path_entries() {
         WindowAppearance::Light,
         runs,
     );
-    assert_eq!(adapter.detail_projection_cache.len(), 2);
+    assert_eq!(prepared.paths.len(), 2);
+    assert_eq!(adapter.detail_gpui_paths.len(), 2);
+    let repainted = adapter.prepare(&snapshot, 1, viewport, bounds, WindowAppearance::Dark, runs);
+    assert_eq!(repainted.paths.len(), 2);
+    assert_eq!(adapter.detail_gpui_paths.len(), 2);
 
     snapshot.series.pop();
-    adapter.prepare(
+    let prepared = adapter.prepare(
         &snapshot,
         2,
         viewport,
@@ -198,8 +159,8 @@ fn removed_series_evict_projection_and_gpui_path_entries() {
         runs,
     );
 
-    assert_eq!(adapter.detail_projection_cache.len(), 1);
-    assert_eq!(adapter.resource_snapshot().path_entries, 1);
+    assert_eq!(prepared.paths.len(), 1);
+    assert_eq!(adapter.detail_gpui_paths.len(), 1);
 }
 
 #[test]
@@ -309,7 +270,6 @@ fn hover_maps_a_rendered_point_back_to_stored_evidence() -> Result<(), Box<dyn s
                 axis: CurveAxis::Step,
             },
             viewport: AlignmentViewport::new(7, 8)?,
-            logical_width: 100,
         }),
     )?;
     let event = recv_event_for_test(&events, Duration::from_secs(10))
@@ -384,7 +344,6 @@ fn synthetic_snapshot(series_count: usize, point_count: i64) -> CurveSnapshot {
     CurveSnapshot {
         viewport: AlignmentViewport::new(0, point_count - 1)
             .expect("generated viewport should be valid"),
-        point_budget: 10_000,
         real_range: Some(
             AlignmentViewport::new(0, point_count - 1).expect("generated range should be valid"),
         ),
@@ -427,144 +386,4 @@ fn ruler_hover_maps_each_curve_to_nearest_stored_evidence() {
             .all(|point| point.canvas_position.x == px(52.))
     );
     assert_ne!(points[0].canvas_position.y, points[1].canvas_position.y);
-}
-
-const CPU_SAMPLES: usize = 10;
-
-fn cpu_record(metric: &str, batch_iterations: u32, samples: &[f64]) -> String {
-    assert_eq!(samples.len(), CPU_SAMPLES, "CPU benchmark sample count");
-    format!(
-        "SEEX_BENCH {{\"schema_version\":3,\"record_type\":\"metric\",\
-         \"domain\":\"viewer\",\"metric\":\"cpu.{metric}\",\"unit\":\"ns/op\",\
-         \"direction\":\"lower\",\"batch_iterations\":{batch_iterations},\
-         \"samples\":{samples:?}}}"
-    )
-}
-
-#[test]
-fn cpu_record_contains_only_ten_raw_samples() {
-    let record = cpu_record("brush.zoom", 2, &[1.0; CPU_SAMPLES]);
-    assert!(record.starts_with("SEEX_BENCH {\"schema_version\":3"));
-    assert!(!record.contains("p95"));
-}
-
-fn measure_cpu_budget(label: &str, mut operation: impl FnMut()) {
-    const CALIBRATION_TARGET: Duration = Duration::from_millis(50);
-    const MINIMUM_SAMPLE: Duration = Duration::from_millis(25);
-
-    for _ in 0..20 {
-        operation();
-    }
-    let mut batch_iterations = 1_u32;
-    loop {
-        let started = std::time::Instant::now();
-        for _ in 0..batch_iterations {
-            operation();
-        }
-        if started.elapsed() >= CALIBRATION_TARGET || batch_iterations >= 1 << 24 {
-            break;
-        }
-        batch_iterations *= 2;
-    }
-    let mut elapsed_ns = Vec::with_capacity(CPU_SAMPLES);
-    for _ in 0..CPU_SAMPLES {
-        let started = std::time::Instant::now();
-        for _ in 0..batch_iterations {
-            operation();
-        }
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed >= MINIMUM_SAMPLE,
-            "calibrated CPU sample completed in less than 25 ms"
-        );
-        elapsed_ns.push(elapsed.as_nanos() as f64 / f64::from(batch_iterations));
-    }
-    let metric = label.replace(' ', ".");
-    println!("{}", cpu_record(&metric, batch_iterations, &elapsed_ns));
-}
-
-#[test]
-#[ignore = "hardware-sensitive release performance validation"]
-fn interactive_chart_cpu_budget() {
-    assert!(
-        black_box(!cfg!(debug_assertions)),
-        "CPU validation requires --release"
-    );
-    let home = range(0., 10_001.);
-    let mut brush = BrushState::new(home).expect("brush should initialize");
-    brush.resize_start(2_000.).expect("brush should resize");
-    brush.resize_end(8_000.).expect("brush should resize");
-    measure_cpu_budget("brush resize", || {
-        brush.resize_start(2_001.).expect("brush should resize");
-        brush.resize_start(2_000.).expect("brush should resize");
-        black_box(brush);
-    });
-    measure_cpu_budget("brush pan", || {
-        brush.pan_by(1.).expect("brush should pan");
-        brush.pan_by(-1.).expect("brush should pan");
-        black_box(brush);
-    });
-    measure_cpu_budget("brush zoom", || {
-        brush.zoom_at(5_000., 1.01).expect("brush should zoom");
-        brush.zoom_at(5_000., 1. / 1.01).expect("brush should zoom");
-        black_box(brush);
-    });
-
-    let snapshot = synthetic_snapshot(10, 10_002);
-    let viewport = Viewport::new(home, range(0., 11.));
-    let bounds = Bounds::new(point(px(0.), px(0.)), size(px(2_500.), px(800.)));
-    let visible = snapshot
-        .series
-        .iter()
-        .map(|curve| curve.run_ref.clone())
-        .collect::<Vec<_>>();
-    let mut adapter = ChartAdapter::default();
-    black_box(adapter.prepare(
-        &snapshot,
-        1,
-        viewport,
-        bounds,
-        WindowAppearance::Light,
-        RenderRuns {
-            baseline: None,
-            emphasized: None,
-            visible: None,
-        },
-    ));
-    measure_cpu_budget("cached path preparation", || {
-        black_box(adapter.prepare(
-            &snapshot,
-            1,
-            viewport,
-            bounds,
-            WindowAppearance::Light,
-            RenderRuns {
-                baseline: None,
-                emphasized: None,
-                visible: None,
-            },
-        ));
-    });
-    let mut revision = 2;
-    measure_cpu_budget("uncached path preparation", || {
-        black_box(adapter.prepare(
-            &snapshot,
-            revision,
-            viewport,
-            bounds,
-            WindowAppearance::Light,
-            RenderRuns {
-                baseline: None,
-                emphasized: None,
-                visible: None,
-            },
-        ));
-        revision += 1;
-    });
-    measure_cpu_budget("hit testing", || {
-        black_box(adapter.hit_test(&snapshot, viewport, point(px(1_250.), px(400.)), &visible));
-    });
-    measure_cpu_budget("ruler hover evidence", || {
-        black_box(adapter.points_at_axis(&snapshot, viewport, 5_000.5, &visible));
-    });
 }

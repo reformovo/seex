@@ -7,14 +7,15 @@ use gpui::{
 use seex::EvidenceCompleteness;
 use seex::RunStatus;
 
-use crate::data::query::{InspectorRunSnapshot, InspectorSnapshot};
+use crate::data::query::{CurveSeriesSnapshot, InspectorRunSnapshot, InspectorSnapshot};
 use crate::domain::RunRef;
 use crate::workbench::MetricPanel;
 
+use super::super::chart;
 use super::super::components::{self, IconName, ResizeEdge, resize_handle};
 use super::super::project_sidebar::run_status;
 use super::super::theme::ViewerTheme;
-use super::super::{format_signed_delta, reasons_label};
+use super::super::{format_signed_delta, reasons_label, track_chart_frame};
 use super::BottomInspector;
 
 #[derive(Clone, Copy, Debug)]
@@ -93,6 +94,7 @@ pub(crate) struct InspectorRow {
 
 pub(crate) struct InspectorRowsContext<'a> {
     pub visible_runs: &'a [RunRef],
+    pub selected: Option<seex_plot::AxisRange>,
     pub baseline: Option<&'a RunRef>,
     pub pinned: &'a [RunRef],
     pub locked_axis: Option<f64>,
@@ -210,21 +212,17 @@ pub(crate) fn inspector_rows(
     snapshot: &InspectorSnapshot,
     context: InspectorRowsContext<'_>,
 ) -> Vec<InspectorRow> {
+    let frame = track_chart_frame(panel, context.selected, context.visible_runs);
     let mut rows = snapshot
         .runs
         .iter()
         .filter(|run| context.visible_runs.contains(&run.run_ref))
         .enumerate()
         .map(|(original_order, run)| {
-            inspector_row(
-                panel,
-                run,
-                context.baseline,
-                context.pinned,
-                context.locked_axis,
-                context.hover_axis,
-                original_order,
-            )
+            let curve = frame
+                .as_ref()
+                .and_then(|frame| frame.snapshot.curve(&run.run_ref));
+            inspector_row(run, curve, &context, original_order)
         })
         .collect::<Vec<_>>();
     sort_inspector_rows(&mut rows, context.sort);
@@ -247,16 +245,14 @@ pub(crate) fn sort_inspector_rows(rows: &mut [InspectorRow], sort: Option<Inspec
     });
 }
 
-pub(crate) fn inspector_row(
-    panel: &MetricPanel,
+fn inspector_row(
     run: &InspectorRunSnapshot,
-    baseline: Option<&RunRef>,
-    pinned: &[RunRef],
-    locked_axis: Option<f64>,
-    hover_axis: Option<f64>,
+    curve: Option<&CurveSeriesSnapshot>,
+    context: &InspectorRowsContext<'_>,
     original_order: usize,
 ) -> InspectorRow {
     let summary = run.summary.as_ref();
+    let cursor = |axis| chart::nearest_sample(curve?, axis).map(|point| (point.x as i64, point.y));
     InspectorRow {
         run_ref: run.run_ref.clone(),
         run_label: run.run.name.clone(),
@@ -277,31 +273,12 @@ pub(crate) fn inspector_row(
         last_value: summary.map(|summary| summary.last_value_f64),
         minimum: summary.map(|summary| summary.min_value_f64),
         maximum: summary.map(|summary| summary.max_value_f64),
-        locked: locked_axis.and_then(|axis| inspector_cursor_point(panel, &run.run_ref, axis)),
-        hover: hover_axis.and_then(|axis| inspector_cursor_point(panel, &run.run_ref, axis)),
-        baseline: baseline == Some(&run.run_ref),
-        pinned: pinned.contains(&run.run_ref),
+        locked: context.locked_axis.and_then(cursor),
+        hover: context.hover_axis.and_then(cursor),
+        baseline: context.baseline == Some(&run.run_ref),
+        pinned: context.pinned.contains(&run.run_ref),
         original_order,
     }
-}
-
-pub(crate) fn inspector_cursor_point(
-    panel: &MetricPanel,
-    run_ref: &RunRef,
-    axis: f64,
-) -> Option<(i64, f64)> {
-    panel
-        .detail
-        .as_ref()?
-        .series
-        .iter()
-        .find(|series| &series.run_ref == run_ref)?
-        .chart_series
-        .as_ref()?
-        .points()
-        .iter()
-        .min_by(|left, right| (left.x - axis).abs().total_cmp(&(right.x - axis).abs()))
-        .map(|point| (point.x as i64, point.y))
 }
 
 pub(crate) const fn inspector_row_group(row: &InspectorRow) -> u8 {

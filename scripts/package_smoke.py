@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pathlib
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -100,9 +101,12 @@ def _verify_archive(crate_path: pathlib.Path, *, version: str) -> None:
         with tempfile.TemporaryDirectory(prefix="seex-package-smoke-") as temporary:
             temporary_root = pathlib.Path(temporary)
             archive.extractall(temporary_root)
+            # rustup otherwise picks the machine default outside the checkout.
+            toolchain = pathlib.Path(__file__).resolve().parents[1] / "rust-toolchain.toml"
+            shutil.copyfile(toolchain, temporary_root / toolchain.name)
             unpacked = temporary_root / prefix
             _run(
-                ["cargo", "test", "--locked", "--all-features"],
+                ["cargo", "test", "--release", "--locked", "--all-features"],
                 cwd=unpacked,
             )
 

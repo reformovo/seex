@@ -7,19 +7,14 @@ use std::time::{Duration, Instant};
 use crate::storage::{ProjectConnection, RunWriterGuard};
 
 use crate::engine::EngineError;
-use crate::engine::bootstrap::{
-    CatalogBackend, NativeStorageConfig, catalog_lock_namespace,
-    open_existing_client_connection_with_config, open_native_connection_with_config,
-};
-#[cfg(test)]
-use crate::engine::query::NativeQueryStore;
 use crate::engine::reporting::{MetricReporter, MetricReporterDiagnostics, MetricValue};
-use crate::engine::time::current_timestamp;
-#[cfg(test)]
-use crate::model::metric::{MetricAggregate, MetricPoint};
 use crate::model::metric::{MetricKey, Step};
 use crate::model::run::{Run, RunId, RunStatus};
 use crate::model::types::{Project, ProjectId};
+use crate::storage::bootstrap::{
+    NativeStorageConfig, catalog_lock_namespace, open_native_connection_with_config,
+};
+use crate::storage::time::current_timestamp;
 
 pub struct NativeClient {
     lock_namespace: PathBuf,
@@ -32,69 +27,16 @@ pub struct NativeClient {
 
 impl NativeClient {
     #[cfg(test)]
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, EngineError> {
-        Self::open_with_metric_queue_capacity(path, 65_536)
+    fn open(path: &Path) -> Result<Self, EngineError> {
+        Self::open_with_config(NativeStorageConfig::new(path, None, None), 65_536)
     }
 
-    #[cfg(test)]
-    pub fn open_with_metric_queue_capacity(
-        path: impl AsRef<Path>,
+    pub fn open_with_config(
+        storage_config: NativeStorageConfig,
         metric_queue_capacity: usize,
     ) -> Result<Self, EngineError> {
-        Self::open_with_storage_config(path, None, None, metric_queue_capacity)
-    }
-
-    #[cfg(test)]
-    pub fn open_with_storage_config(
-        path: impl AsRef<Path>,
-        catalog_path: Option<PathBuf>,
-        data_path: Option<PathBuf>,
-        metric_queue_capacity: usize,
-    ) -> Result<Self, EngineError> {
-        Self::open_with_catalog_backend_storage_config(
-            path,
-            CatalogBackend::DuckDb,
-            catalog_path,
-            data_path,
-            metric_queue_capacity,
-        )
-    }
-
-    pub fn open_with_catalog_backend_storage_config(
-        path: impl AsRef<Path>,
-        catalog_backend: CatalogBackend,
-        catalog_path: Option<PathBuf>,
-        data_path: Option<PathBuf>,
-        metric_queue_capacity: usize,
-    ) -> Result<Self, EngineError> {
-        Self::open_with_catalog_backend_storage_config_mode(
-            path,
-            catalog_backend,
-            catalog_path,
-            data_path,
-            metric_queue_capacity,
-            false,
-        )
-    }
-
-    fn open_with_catalog_backend_storage_config_mode(
-        path: impl AsRef<Path>,
-        catalog_backend: CatalogBackend,
-        catalog_path: Option<PathBuf>,
-        data_path: Option<PathBuf>,
-        metric_queue_capacity: usize,
-        must_exist: bool,
-    ) -> Result<Self, EngineError> {
-        let root_path = path.as_ref().to_path_buf();
-        let storage_config =
-            NativeStorageConfig::with_backend(catalog_backend, &root_path, catalog_path, data_path);
-        let catalog_path = storage_config.catalog_path().to_owned();
-        let connection = if must_exist {
-            open_existing_client_connection_with_config(storage_config.clone())?
-        } else {
-            open_native_connection_with_config(storage_config.clone())?
-        };
-        let lock_namespace = catalog_lock_namespace(&catalog_path)?;
+        let connection = open_native_connection_with_config(storage_config.clone())?;
+        let lock_namespace = catalog_lock_namespace(storage_config.catalog_path())?;
         let connection = Arc::new(Mutex::new(ProjectConnection::with_catalog_write_lock(
             connection,
             storage_config,
@@ -145,11 +87,6 @@ impl NativeClient {
             })
     }
 
-    #[cfg(test)]
-    pub fn list_projects(&self) -> Result<Vec<Project>, EngineError> {
-        Ok(self.connection()?.list_projects()?)
-    }
-
     pub fn create_run(
         &self,
         project_id: &ProjectId,
@@ -184,12 +121,7 @@ impl NativeClient {
     }
 
     pub fn get_run(&self, run_id: &RunId) -> Result<Run, EngineError> {
-        let connection = self.connection()?;
-        if connection.uses_sqlite_catalog() {
-            Ok(connection.fresh_read()?.get_run(run_id)?)
-        } else {
-            Ok(connection.get_run(run_id)?)
-        }
+        Ok(self.connection()?.fresh_read()?.get_run(run_id)?)
     }
 
     pub fn resume_run(&self, run_id: &RunId) -> Result<Run, EngineError> {
@@ -204,25 +136,6 @@ impl NativeClient {
         }
         self.acquire_run_writer(run_id)?;
         Ok(run)
-    }
-
-    #[cfg(test)]
-    pub fn list_runs_filtered(
-        &self,
-        project_id: &ProjectId,
-        status: Option<RunStatus>,
-        limit: Option<usize>,
-        offset: usize,
-    ) -> Result<Vec<Run>, EngineError> {
-        if !self.project_exists(project_id)? {
-            return Err(EngineError::ProjectNotFound {
-                project_id: project_id.as_str().to_owned(),
-            });
-        }
-
-        Ok(self
-            .connection()?
-            .list_runs(project_id, status, limit, offset)?)
     }
 
     pub fn finish_run(&self, run_id: &RunId) -> Result<Run, EngineError> {
@@ -357,55 +270,6 @@ impl NativeClient {
             )
             .map_err(crate::storage::StorageError::from)?;
         Ok(value.map(Step::new))
-    }
-
-    #[cfg(test)]
-    pub fn query_metric(
-        &self,
-        run_id: &RunId,
-        metric_key: &MetricKey,
-        start_step: Option<Step>,
-        end_step: Option<Step>,
-        max_points: Option<usize>,
-    ) -> Result<Vec<MetricPoint>, EngineError> {
-        let connection = self.connection()?;
-        let fresh = connection.fresh_read()?;
-        NativeQueryStore::new(&fresh)
-            .query_metric(run_id, metric_key, start_step, end_step, max_points)
-    }
-
-    #[cfg(test)]
-    pub fn objective_evidence(
-        &self,
-        run_id: &RunId,
-        objective: &crate::model::comparison::ObjectiveMetric,
-    ) -> Result<crate::model::comparison::ObjectiveEvidence, EngineError> {
-        let run = self.get_run(run_id)?;
-        let connection = self.connection()?;
-        let fresh = connection.fresh_read()?;
-        NativeQueryStore::new(&fresh).objective_evidence(run_id, run.status, objective)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ranking_evidence(
-        &self,
-        run_ids: &[RunId],
-        objective: &crate::model::comparison::ObjectiveMetric,
-    ) -> Result<Vec<(Run, crate::model::comparison::ObjectiveEvidence)>, EngineError> {
-        let connection = self.connection()?;
-        let runs = connection.get_runs(run_ids)?;
-        let fresh = connection.fresh_read()?;
-        let evidence =
-            NativeQueryStore::new(&fresh).objective_evidence_for_runs(&runs, objective)?;
-        Ok(runs.into_iter().zip(evidence).collect())
-    }
-
-    #[cfg(test)]
-    pub fn list_metrics(&self, run_id: &RunId) -> Result<Vec<MetricAggregate>, EngineError> {
-        let run = self.get_run(run_id)?;
-        let connection = self.connection()?;
-        let fresh = connection.fresh_read()?;
-        NativeQueryStore::new(&fresh).list_metrics(run_id, run.status)
     }
 
     fn project_exists(&self, project_id: &ProjectId) -> Result<bool, EngineError> {
@@ -753,14 +617,12 @@ enum RunAdmission {
 
 #[cfg(test)]
 mod tests {
+    use crate::storage::ProjectMetricReader;
     use std::fs::File;
 
     use super::*;
-    use crate::engine::bootstrap::{
-        attach_ducklake, open_native_connection, setup_duckdb_catalog_adapter,
-    };
-    use crate::model::comparison::{
-        ComparisonOutcome, ComparisonPreference, ObjectiveDirection, ObjectiveMetric,
+    use crate::storage::bootstrap::{
+        open_existing_native_connection_with_config, open_native_connection,
     };
 
     fn partition_contains_parquet(path: &Path) -> std::io::Result<bool> {
@@ -800,10 +662,12 @@ mod tests {
         let catalog_path = custom_root.join("catalog").join("catalog.db");
         let data_path = custom_root.join("parquet-data");
 
-        let client = NativeClient::open_with_storage_config(
-            &root_path,
-            Some(catalog_path.clone()),
-            Some(data_path.clone()),
+        let client = NativeClient::open_with_config(
+            NativeStorageConfig::new(
+                &root_path,
+                Some(catalog_path.clone()),
+                Some(data_path.clone()),
+            ),
             65_536,
         )?;
         let project = client.create_project(
@@ -823,8 +687,6 @@ mod tests {
     #[test]
     fn open_stores_application_tables_in_catalog_file() -> Result<(), Box<dyn std::error::Error>> {
         let root_path = std::env::temp_dir().join(format!("seex-client-{}", uuid::Uuid::new_v4()));
-        let catalog_path = root_path.join(".seex").join("catalog.ducklake");
-        let data_path = root_path.join(".seex").join("data");
         {
             let client = NativeClient::open(&root_path)?;
             let project = client.create_project(
@@ -838,9 +700,9 @@ mod tests {
             )?;
         }
 
-        let connection = duckdb::Connection::open_in_memory()?;
-        attach_ducklake(&connection, &catalog_path, &data_path)?;
-        setup_duckdb_catalog_adapter(&connection, &catalog_path)?;
+        let connection = open_existing_native_connection_with_config(NativeStorageConfig::new(
+            &root_path, None, None,
+        ))?;
         let stored: (i64, i64) = connection.query_row(
             "SELECT
                  (SELECT count(*) FROM seex_projects),
@@ -907,20 +769,21 @@ mod tests {
         let root_path = std::env::temp_dir().join(format!("seex-client-{}", uuid::Uuid::new_v4()));
         let client = NativeClient::open(&root_path)?;
 
-        assert_eq!(client.list_projects()?, []);
+        let reader = crate::Reader::builder(&root_path).open()?;
+        assert_eq!(reader.projects()?, []);
 
         let first =
             client.create_project("local training", Some(ProjectId::from_string("project-1")))?;
         let second = client.create_project("sweep", Some(ProjectId::from_string("project-2")))?;
 
-        assert_eq!(client.list_projects()?, [first, second]);
+        assert_eq!(reader.projects()?, [first, second]);
         std::fs::remove_dir_all(root_path)?;
         Ok(())
     }
 
     #[test]
-    fn list_runs_filters_status_and_paginates_stable_order()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn reader_pages_runs_newest_first_with_current_status() -> Result<(), Box<dyn std::error::Error>>
+    {
         let root_path = std::env::temp_dir().join(format!("seex-client-{}", uuid::Uuid::new_v4()));
         let client = NativeClient::open(&root_path)?;
         let project = client.create_project(
@@ -945,12 +808,14 @@ mod tests {
         client.finish_run(&first.run_id)?;
         client.fail_run(&third.run_id)?;
 
-        let page = client.list_runs_filtered(&project.project_id, None, Some(1), 1)?;
-        let finished =
-            client.list_runs_filtered(&project.project_id, Some(RunStatus::Finished), None, 0)?;
-
-        assert_eq!(page, [second]);
-        assert_eq!([finished[0].run_id.as_str()], [first.run_id.as_str()]);
+        let reader = crate::Reader::builder(&root_path).open()?;
+        let first_page = reader.runs_page(&project.project_id, None, 1)?;
+        assert_eq!(first_page[0].run_id, third.run_id);
+        assert_eq!(first_page[0].status, RunStatus::Failed);
+        let rest = reader.runs_page(&project.project_id, first_page.last(), 2)?;
+        assert_eq!(rest[0], second);
+        assert_eq!(rest[1].run_id, first.run_id);
+        assert_eq!(rest[1].status, RunStatus::Finished);
         std::fs::remove_dir_all(root_path)?;
         Ok(())
     }
@@ -982,13 +847,16 @@ mod tests {
         let run_handle = client.run_handle(run);
 
         run_handle.log_metric_at_step("train/loss", 0, 0.25)?;
-        let points = client.query_metric(
-            &run_handle.run_id,
-            &MetricKey::from_string("train/loss"),
-            None,
-            None,
-            None,
-        )?;
+        let fresh = client.connection()?.fresh_read()?;
+        let points = ProjectMetricReader::new(&fresh)
+            .query_metric(
+                &run_handle.run_id,
+                &MetricKey::from_string("train/loss"),
+                None,
+                None,
+                crate::MAX_CHART_POINTS,
+            )?
+            .points;
 
         assert_eq!(points, []);
         assert_eq!(client.diagnostics().pending_reports, 1);
@@ -1050,13 +918,16 @@ mod tests {
 
         let finished = client.finish_run(&run.run_id)?;
         let late_log = run_handle.log_metric_at_step("train/loss", 1, 0.125);
-        let points = client.query_metric(
-            &run.run_id,
-            &MetricKey::from_string("train/loss"),
-            None,
-            None,
-            None,
-        )?;
+        let fresh = client.connection()?.fresh_read()?;
+        let points = ProjectMetricReader::new(&fresh)
+            .query_metric(
+                &run.run_id,
+                &MetricKey::from_string("train/loss"),
+                None,
+                None,
+                crate::MAX_CHART_POINTS,
+            )?
+            .points;
 
         assert_eq!(finished.status, RunStatus::Finished);
         assert_eq!(points.len(), 1);
@@ -1087,8 +958,10 @@ mod tests {
         run_handle.log_metric_at_step("train/loss", 0, 0.125)?;
         run_handle.log_metric_at_step("eval/accuracy", 0, 0.8)?;
 
-        client.finish_run(&run.run_id)?;
-        let summaries = client.list_metrics(&run.run_id)?;
+        let finished = client.finish_run(&run.run_id)?;
+        let fresh = client.connection()?.fresh_read()?;
+        let summaries =
+            ProjectMetricReader::new(&fresh).list_metrics(&finished.run_id, finished.status)?;
 
         assert_eq!(
             summaries
@@ -1303,13 +1176,7 @@ mod tests {
     #[test]
     fn reopening_store_recovers_terminal_inline_flush() -> Result<(), Box<dyn std::error::Error>> {
         let root_path = std::env::temp_dir().join(format!("seex-client-{}", uuid::Uuid::new_v4()));
-        let client = NativeClient::open_with_catalog_backend_storage_config(
-            &root_path,
-            CatalogBackend::Sqlite,
-            None,
-            None,
-            65_536,
-        )?;
+        let client = NativeClient::open(&root_path)?;
         let project = client.create_project(
             "local training",
             Some(ProjectId::from_string("project-recovery")),
@@ -1352,8 +1219,7 @@ mod tests {
         }
         client.shutdown(None)?;
 
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, &root_path, None, None);
+        let config = NativeStorageConfig::new(&root_path, None, None);
         let reader =
             crate::storage::bootstrap::open_existing_native_connection_with_config(config)?;
         let pending: i64 = reader.query_row(
@@ -1370,20 +1236,14 @@ mod tests {
         assert_eq!(visible_points, 1);
         drop(reader);
 
-        let failed_recovery = NativeClient::open_with_catalog_backend_storage_config(
-            &root_path,
-            CatalogBackend::Sqlite,
-            None,
-            None,
-            65_536,
-        );
+        let failed_recovery = NativeClient::open(&root_path);
         assert!(
             failed_recovery.is_err(),
             "writer open must retry and fail while flush is blocked"
         );
 
         let reader = crate::storage::bootstrap::open_existing_native_connection_with_config(
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, &root_path, None, None),
+            NativeStorageConfig::new(&root_path, None, None),
         )?;
         let pending_after_failure: i64 = reader.query_row(
             "SELECT value FROM seex_storage_metadata WHERE key = 'flush_pending'",
@@ -1395,28 +1255,20 @@ mod tests {
 
         std::fs::remove_file(&metric_points_path)?;
         std::fs::create_dir_all(&metric_points_path)?;
-        let recovered = NativeClient::open_with_catalog_backend_storage_config_mode(
-            &root_path,
-            CatalogBackend::Sqlite,
-            None,
-            None,
-            65_536,
-            true,
-        )?;
+        let recovered = NativeClient::open(&root_path)?;
         let partition_path = metric_points_path
             .join("run_id=run-recovery")
             .join("metric_key_encoded=train%252Floss");
         assert!(partition_contains_parquet(&partition_path)?);
         recovered.shutdown(None)?;
-        let config =
-            NativeStorageConfig::with_backend(CatalogBackend::Sqlite, &root_path, None, None);
+        let config = NativeStorageConfig::new(&root_path, None, None);
         let connection = open_native_connection_with_config(config.clone())?;
         connection.execute(
             "UPDATE seex_storage_metadata SET value = 1 WHERE key = 'flush_pending'",
             [],
         )?;
         drop(connection);
-        let recovered_again = open_existing_client_connection_with_config(config)?;
+        let recovered_again = open_native_connection_with_config(config)?;
         let pending: i64 = recovered_again.query_row(
             "SELECT value FROM seex_storage_metadata WHERE key = 'flush_pending'",
             [],
@@ -1762,10 +1614,11 @@ mod tests {
     }
 
     #[test]
-    fn comparison_and_ranking_read_cross_project_objectives()
+    fn inspector_preserves_request_order_missing_metrics_and_repeated_runs()
     -> Result<(), Box<dyn std::error::Error>> {
-        let root_path = std::env::temp_dir().join(format!("seex-client-{}", uuid::Uuid::new_v4()));
-        let client = NativeClient::open(&root_path)?;
+        let root = tempfile::tempdir()?;
+        let root_path = root.path();
+        let client = NativeClient::open(root_path)?;
         let project_a = client.create_project(
             "project a",
             Some(ProjectId::from_string("comparison-project-a")),
@@ -1798,37 +1651,34 @@ mod tests {
         client.finish_run(&reference.run_id)?;
         client.finish_run(&candidate.run_id)?;
         client.finish_run(&missing.run_id)?;
-        let objective = ObjectiveMetric {
-            metric_key: MetricKey::from_string("loss"),
-            direction: ObjectiveDirection::Minimize,
-        };
-
-        let comparison = client.compare_runs(&candidate.run_id, &reference.run_id, &objective)?;
-        let ranking = client.rank_runs(
-            &[
-                reference.run_id.clone(),
-                candidate.run_id.clone(),
-                missing.run_id.clone(),
-            ],
-            &objective,
-        )?;
-
-        assert_eq!(comparison.outcome, Some(ComparisonOutcome::Improved));
-        assert_eq!(comparison.preference, ComparisonPreference::Candidate);
+        let reader = crate::Reader::builder(root_path).open()?;
+        let ids = [
+            candidate.run_id.clone(),
+            missing.run_id,
+            reference.run_id,
+            candidate.run_id,
+        ];
+        let inspected = reader
+            .inspect_metric_for_desktop(&ids, &MetricKey::from_string("loss"), &mut || false)?
+            .expect("not superseded");
+        assert_eq!(inspected.len(), ids.len());
+        for (row, id) in inspected.iter().zip(ids) {
+            assert_eq!(row.run.run_id, id);
+            assert_eq!(row.evidence.run_id, id);
+            assert_eq!(
+                row.evidence.last_value_f64,
+                row.summary.as_ref().map(|s| s.last_value_f64)
+            );
+        }
+        assert_eq!(inspected[0].evidence.last_value_f64, Some(1.0));
         assert_eq!(
-            ranking
-                .entries
-                .iter()
-                .map(|entry| (entry.evidence.run_id.as_str(), entry.rank))
-                .collect::<Vec<_>>(),
-            vec![
-                ("comparison-candidate", Some(1)),
-                ("comparison-reference", Some(2)),
-                ("comparison-missing", None),
-            ]
+            inspected[1].evidence.reasons,
+            [crate::EvidenceReason::MissingMetric]
         );
+        assert_eq!(inspected[2].evidence.last_value_f64, Some(2.0));
+        assert_eq!(inspected[3].summary, inspected[0].summary);
+        assert_eq!(inspected[3].evidence, inspected[0].evidence);
         client.shutdown(None)?;
-        std::fs::remove_dir_all(root_path)?;
         Ok(())
     }
 

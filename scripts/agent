@@ -1,0 +1,36 @@
+#!/bin/sh
+# Start an interactive Seex agent in Herdr Core, from this checkout.
+set -eu
+
+usage() {
+    echo "Usage: scripts/agent lead | scripts/agent NAME {codex|claude|pi} MODEL 'TASK'" >&2
+    exit 2
+}
+
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+if [ "$#" -eq 1 ] && [ "$1" = lead ]; then
+    exec hc run --bg --keep --no-parent --name seex-lead --cwd "$root" -- \
+        codex --no-daemon -c 'model_reasoning_effort="persistent"'
+fi
+
+[ "$#" -eq 4 ] && [ -n "$4" ] || usage
+case "$1" in ''|lead|*[!a-z0-9._-]*) usage ;; esac
+case "$3" in -*|'') usage ;; esac
+: "${HC_TERMINAL_ID:?Start workers from the Codex lead in Herdr Core}"
+name=$1
+model=$3
+task="You are a Seex worker in $root. Only edit files explicitly assigned below.
+Do not delegate, stage, commit, push or change branches. Leave other edits and local data alone.
+When done or blocked, report findings, changed files and checks with: hc send $HC_TERMINAL_ID 'report'
+
+$4"
+case "$2:${model##*/}" in
+    codex:gpt-?*) set -- codex --no-daemon --model "$model" -c 'model_reasoning_effort="high"' ;;
+    claude:claude-?*|claude:opus|claude:sonnet|claude:haiku|claude:fable)
+        set -- claude --model "$model" ;;
+    pi:deepseek-flash|pi:deepseek-v*-flash|pi:deepseek-v*-flash-fast)
+        set -- pi --model "$model" ;;
+    *) usage ;;
+esac
+
+exec hc run --bg --cwd "$root" --name "seex-$name" -- "$@" "$task"

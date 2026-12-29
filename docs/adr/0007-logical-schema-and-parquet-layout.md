@@ -1,7 +1,8 @@
 # ADR 0007: V2 Logical Schema and Parquet Layout
 
 ## Status
-Accepted.
+Partially superseded by [ADR 0019](0019-append-only-metric-observations.md).
+The original duplicate-Step and ordering rules below do not apply to native v5.
 
 ## Context
 V2 needs the catalog database, DuckLake logical schema, and Parquet data layout

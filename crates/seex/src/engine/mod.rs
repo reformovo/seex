@@ -1,24 +1,8 @@
 //! Native engine over DuckLake.
 
-pub mod bootstrap {
-    pub use crate::storage::bootstrap::*;
-}
 pub mod client;
-pub mod comparison;
-pub mod query;
-pub mod ranking;
 pub mod reporting;
-mod time {
-    pub use crate::storage::time::*;
-}
-#[cfg(test)]
-pub mod write {
-    pub use crate::storage::write::*;
-}
 
-// Unified error type for engine operations.
-// Merged from engine/error.rs per oracle review (simplify: extract to
-// error.rs when this grows beyond a handful of variants).
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
     #[error("I/O error: {0}")]
@@ -35,8 +19,6 @@ pub enum EngineError {
     RunAlreadyActive { run_id: String },
     #[error("run not found: {run_id}")]
     RunNotFound { run_id: String },
-    #[error("duplicate run identity in request: {run_id}")]
-    DuplicateRunIdentity { run_id: String },
     #[error("run is closed for metric reporting: {run_id}")]
     RunClosed { run_id: String },
     #[error("invalid run transition for {run_id}: {from} -> {to}")]
@@ -45,10 +27,6 @@ pub enum EngineError {
         from: &'static str,
         to: &'static str,
     },
-    #[error("metric query max_points must be at least 2, got {max_points}")]
-    MetricQueryMaxPointsTooSmall { max_points: usize },
-    #[error("metric query max_points is too large for DuckDB LTTB: {max_points}")]
-    MetricQueryMaxPointsTooLarge { max_points: usize },
     #[error("metric queue is full")]
     MetricQueueFull,
     #[error("timed out waiting for the catalog write lock")]
@@ -115,9 +93,6 @@ impl From<crate::storage::StorageError> for EngineError {
                 source,
             },
             error @ StorageError::StorageDuckDb { .. } => Self::StorageFailure(error),
-            StorageError::QueryMaxPointsTooLarge { max_points } => {
-                Self::MetricQueryMaxPointsTooLarge { max_points }
-            }
             StorageError::InvalidRunStatus { status } => Self::InvalidRunStatus { status },
             StorageError::InvalidTimestamp { field, millis } => {
                 Self::InvalidTimestamp { field, millis }

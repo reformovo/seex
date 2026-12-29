@@ -37,11 +37,8 @@ Repeated reports contribute separately to counts and extrema. Consumers must
 not interpret repeated Steps as corrections or infer which equal-Step report
 was last. Training-step uniqueness is not enforced at admission.
 
-Delete LWW first as a correctness change. Establish a new append-only baseline
-before claiming performance improvements; a comparison with old winner queries
-is not a semantics-preserving optimization. Measure reporting, persistence,
-finish and complete Reader requests independently. Rollup, production layout
-switches and incremental business compaction are outside this change.
+Measurements from the former last-write-wins implementation do not describe
+v5, which answers a different query.
 
 ## Update (2026-10-22): query-time series diagnostics removed
 

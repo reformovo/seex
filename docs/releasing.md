@@ -57,7 +57,7 @@ uv run pytest
 git diff --check
 ```
 
-Run a performance comparison only for a measured hot path, following `docs/performance-validation.md`.
+For a reported slowdown, see [investigating a slow operation](performance-validation.md).
 
 Build from the application crate directory. In `cargo-bundle 0.12.0`, icon paths are relative to the current directory; the workspace root silently omits the icon.
 

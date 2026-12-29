@@ -1,35 +1,8 @@
-# DuckDB 2.0 升级：状态、阻塞项与后续优化
+# DuckDB 2.0 升级与构建注意事项
 
-## 现状
-
-候选改动（未落地）：
-
-- `crates/seex/Cargo.toml`：`duckdb ~1.10504.0`（DuckDB 1.5.4）→ `~1.20000.1`（DuckDB 2.0.0 LTS）。
-- `Cargo.lock`：随之重新解析，`arrow` 58 → 60。
-- `crates/seex/src/storage/sampling.rs`：2.0 的 `Statement::step()` 返回
-  `Result<Option<StructArray>>`，两处调用点补 `?`。
-- `rust-toolchain.toml`：`1.97.1` → `1.99.1`（解 B3，同时带来两个必须随之修的 lint）。
-- `crates/seex/src/engine/reporting.rs`：`Atomic::fetch_update` → `try_update`。
-- `crates/seex-app/src/desktop/session/persistence.rs`：去掉多余的 `&`
-  （clippy `needless_borrows_for_generic_args`）。
-
-行为与 Python API 形状不变；`try_update` 需要 Rust ≥ 1.99，已由 toolchain
-文件固定。
-
-## 已验证（Rust 1.99.1 + DuckDB 2.0.0 / duckdb-rs 1.20000.1）
-
-| 检查 | 命令 | 结果 |
-| --- | --- | --- |
-| 全工作区编译（debug） | `cargo check --workspace --all-targets` | 通过 |
-| clippy | `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 通过 |
-| rustfmt | `cargo fmt --all -- --check` | 通过 |
-| 工作区测试（release） | `cargo test --release --workspace --all-features` | 全部通过（含 seex-app 214 项） |
-| Rust 测试（release） | `cargo test --release -p seex` | 151 单测 + 全部集成测试通过 |
-| Python 测试 | `pytest`（strip 后的 release wheel） | 107 通过 |
-| Python lint/type | `ruff format --check`、`ruff check`、`pyright` | 通过 |
-
-无需额外构建覆盖：`duckdb-rs 1.20000.1` 已修正 bundled 构建的扩展版本号，
-裸 `cargo build` 即可正常 `INSTALL ducklake`。
+Seex 0.1.0b6 起使用 DuckDB 2.0.0 和 duckdb-rs 1.20000.1。升级不改变
+本地 SQLite catalog 和 Parquet 的存储边界。以下记录升级时验证过的构建问题；
+当前工具链见 [rust-toolchain.toml](../../rust-toolchain.toml)。
 
 ## 上游问题与决策
 
@@ -111,47 +84,3 @@ Linux aarch64 改为在原生 arm64 runner（`ubuntu-24.04-arm`）上构建：ma
 交叉工具链是 GCC 7.5，无法编译 DuckDB 2.0 的 C++17 源码。
 
 b5 发布过 ppc64le/s390x/armv7/32 位 x86 wheel，b6 起不再提供。
-
-## 落地步骤
-
-1. 升级 `duckdb` 到 `~1.20000.1`（已含 #917/#918 修复），确认无需
-   `CXXFLAGS` 覆盖。
-2. 测试 profile 已改为 release（CI 与 `uv sync`/`uv run` 一致）。
-3. 已更新 `README.md` 的引擎版本与离线扩展说明，并在 `0.1.0b6` 发布说明新增
-   “Runtime”一节。存储仍是 SQLite catalog + Parquet，engine 升级不需要迁移。
-
-## 升级后的优化计划
-
-按“收益/风险”排序，均不改变 Parquet 兼容边界。
-
-1. **行组裁剪与分区感知（最高性价比，零 schema 代价）**
-   2.0 把 zone map / Parquet bloom 扩展到 `IN`、函数谓词、struct/list/
-decimal/UUID，planner 直接利用 lakehouse 分区；DuckLake 1.1 又补了 OR、
-`IS NULL`、struct 字段和 join build 侧下推。`metric_points` 已按
-`(run_id, metric_key_encoded)` 分区，冷读放大应直接下降。用现有
-`bench_minio_metric_query.py` 的替代路径或本地基准量读放大。
-2. **DuckLake 1.1 catalog 操作**
-   attach/列表与内联提交显著变快（官方 PG catalog 基准 27×/102×）。影响
-   `init/open` 冷启动与 flush 提交，先重跑现有基准确认落到自己的路径上。
-3. **表级布局选项**
-   `CREATE TABLE ... WITH (parquet_compression=...)`、`ALTER TABLE ... SET/
-RESET`、`ducklake_merge_adjacent_files(newer_than/older_than)`、
-`rewrite_data_files(max_compacted_files)`：按表定压缩，只压冷窗口，避免重写
-热文件。
-4. **执行器白拿项**
-   聚合可溢写、partial aggregate 下推到 join 之下、冗余聚合复用。
-5. **metric aggregates 的增量维护**
-   触发器在 DuckLake 表上不可用、2.0 也没有物化视图（已实测）。沿用
-   “watermark 找脏 key + 按 `(run_id, metric_key)` 重算”的模式，参考
-   DuckDB streaming patterns 的 delta processor；聚合语义必须保留
-   last-write-wins 去重，不能照搬可加计数。
-6. **暂缓**
-   异步 I/O 对本地冷读只有约 1.5×，当前存储已移除对象存储面，优先级低；
-   EFC 对本地文件默认不生效（`cache_local_files=false`）；Quack server 与
-   `VARIANT` 元数据存储留作独立 ADR。
-
-## 未验证
-
-- 完整性能门禁（`scripts/performance_gate.py`）与 A-B-B-A 对比未跑。
-- debug-profile 验收不再运行；原生 store 测试统一 release（见 B2）。
-- Linux/Windows 构建未验证。

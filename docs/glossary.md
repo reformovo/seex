@@ -1,93 +1,40 @@
-# Seex Glossary
+# Seex glossary
 
-This glossary defines the native product language. Version-specific
-architecture documents define which terms are contractually required for each
-release.
+## Training and storage
 
-## Product Terms
-- **Seex**: The unified SDK, CLI, and desktop application brand, pronounced
-  “six” (`/sɪks/`).
-- **Project**: Lightweight namespace for related runs; metadata stays minimal.
-- **Run**: One training execution with user-supplied or generated `run_id`.
-- **Terminal run**: A run whose lifecycle state is `finished` or `failed`.
-  Terminal runs are queryable, but they cannot be resumed for metric reporting.
-- **Run finalization**: The explicit transition that closes metric admission
-  for one run, drains reports admitted before the close barrier, writes a
-  terminal lifecycle state, and then attempts terminal-run Parquet visibility.
-- **Metric key**: User-facing metric name; path escaping is storage detail.
-- **Metric series**: All points for one `(run_id, metric_key)` pair.
-- **Metric point**: One numeric observation in a metric series.
-- **Metric reporting**: The hot-path handoff from training code to Seex.
-  Reporting must not block training progress.
-- **Queued report**: A metric report received by the hot-path API but not yet
-  durably admitted. Queued reports may be lost if the process exits before
-  admission.
-- **Metric queue**: The bounded in-process handoff used by the hot-path metric
-  reporting API. A full metric queue is an admission failure, not a silent drop.
-- **Accepted report**: A metric report that Seex has durably admitted and
-  can recover after process restart. Admission to an in-process buffer alone is
-  not acceptance.
-- **Persisted metric point**: A metric point that has been written to the
-  native storage engine and is visible to Seex queries under effective-series
-  semantics.
-- **Data discovery**: Traversal from stored projects to runs, metric series,
-  and persisted metric points without requiring their identifiers in advance.
-- **Read surface**: The read-only product boundary through which trainers and
-  agents discover and consume stored Seex data. It is not an agent-specific
-  API or direct access to storage internals.
-- **Native project store**: The authoritative local collection of project
-  metadata, run lifecycle state, and persisted metric points, including points
-  not yet exported to Parquet.
-- **Parquet dataset**: An open, fact-only representation of flushed metric
-  points that follows the Seex Parquet compatibility contract. It is not a
-  catalog or an authoritative native project store.
-- **Run summary**: Derived per-run values for run lists and comparisons.
-- **Comparison axis**: Requested basis for ordering metric observations across
-  Runs without changing their measured values.
-- **Objective metric**: Primary metric and direction used to compare Runs.
-- **Comparison evidence**: Derived facts and qualifications supporting a Run
-  comparison.
-- **Comparison report**: One candidate/reference primary comparison plus
-  ordered secondary metric evidence.
-- **Secondary metric**: Supporting comparison evidence that does not affect
-  objective outcome, preference, ranking, or tie-breaking.
-- **Completeness**: Whether comparison evidence is complete, partial,
-  unavailable, or invalid.
-- **Outcome**: Numeric relationship between a candidate and its reference.
-- **Preference**: Read-only advice derived from an outcome and its evidence.
-- **Candidate**: Request role for the Run being evaluated.
-- **Reference**: Request role for the Run against which a candidate is compared.
-- **Baseline**: Explicitly requested reference role in a generic comparison.
-- **Incumbent**: Reference role in an autoresearch comparison.
-- **Metric aggregate**: Materialized-view-like index/state from metric writes.
-- **Reporting diagnostics**: Minimal observable state for pending reports,
-  queue-full failures, persisted reports, writer state, and last errors.
-  Diagnostics are a runtime snapshot, not durable history, telemetry, or query
-  results.
-- **Flush diagnostics**: Runtime-only client diagnostics for the current
-  process's latest terminal-run data flush attempt. They are not catalog state
-  and are not recoverable after process restart.
-- **Run-writer lock**: Local OS advisory lock that allows only one active
-  writer client to hold a writable handle for a run. Lock files are runtime
-  state, not catalog tables.
+- **Native store:** one local SQLite WAL catalog and its DuckLake-managed data.
+  A directory of Parquet files alone is not a store.
+- **Project:** a namespace for related Runs in a store.
+- **Run:** one training execution. Its ID is unique within a store. A running
+  Run may be resumed if no writer owns it. Finished and failed are terminal.
+- **Metric key:** the name a trainer reports, such as `train/loss`. A **series**
+  consists of the observations for one Run and key.
+- **Observation** (metric point): a numeric value at a Step, with an observation
+  timestamp and an ingestion timestamp. Repeating a Step adds an observation;
+  it does not correct an earlier one.
+- **Report:** one logging call. Its metrics enter the queue together or not at
+  all. A queued report is not yet durable. A persisted observation may still
+  be inline in DuckLake before it reaches Parquet.
+- **Terminal intent:** the first requested outcome, finished or failed. All
+  handles for that Run share this choice while finalization is retried.
+- **Summary** (metric aggregate): count, extrema and an observed value at the
+  highest Step of a series. A chart may contain far fewer points.
 
-## Storage Terms
-- **Seex logical schema**: Product-owned project, run, metric, point, and
-  summary schema.
-- **Parquet schema**: The open compatibility boundary for native metric data.
-- **Catalog backend**: The database engine DuckLake uses for metadata in native
-  mode. DuckDB is the default backend; SQLite is also supported locally.
-- **Data path**: The local filesystem location where DuckLake writes Parquet
-  data files.
-- **Catalog path**: The local path or connection target used for DuckLake
-  catalog metadata.
-- **DuckLake**: The required native storage engine. It is a core
-  dependency during validation, not a public product protocol.
-- **Native mode**: Local-first operation without a separate service process.
+## Viewer
 
-## Out Of Current Native Scope
-- Workspace and organization hierarchy.
-- Cloud implementation and Cloud source files.
-- Run or metric deletion.
-- Agent memory tables such as hypothesis, insight, decision, and report.
-- MCP server and tool-calling APIs.
+- **Data source:** a local store configured for the Viewer. A **source alias**
+  identifies it independently of its machine-local path. A Run reference
+  includes the alias, Project ID and Run ID.
+- **Workbench:** the collection of named Analysis Views and shared organization
+  and layout. The workbench document stores references, not training data.
+- **Analysis View:** a selection of Runs, metric panels and a shared viewport.
+  A **metric panel** shows one key across the selected Runs.
+- **Baseline:** the optional reference Run for comparisons in one View.
+- **Pinned:** a Run grouped separately within a View, or a Project grouped
+  separately across the workbench. Pinning a Project does not pin its Runs.
+- **Archived:** hidden from normal listings across Views. Archiving a Project
+  or Run does not delete data or change Run status.
+- **Overview:** a curve over the full non-negative Step axis. **Detail** is a
+  new read for a narrower viewport when the overview lacks resolution.
+- **Inspector:** whole-series evidence for the selected metric, independent
+  of the zoom level. See [charts and comparisons](comparison-semantics.md).

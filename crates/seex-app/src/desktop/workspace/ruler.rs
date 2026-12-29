@@ -27,17 +27,10 @@ pub(crate) enum BrushMutation {
     Pan(f64),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CurveFrameQuality {
-    Overview,
-    Detail,
-}
-
 pub(crate) struct TrackChartFrame {
     pub snapshot: Arc<CurveSnapshot>,
     pub revision: u64,
     pub viewport: Viewport,
-    pub quality: CurveFrameQuality,
 }
 
 pub(crate) fn update_brush_drag(
@@ -66,30 +59,26 @@ pub(crate) fn track_chart_frame(
     selected: Option<AxisRange>,
     visible_runs: &[RunRef],
 ) -> Option<TrackChartFrame> {
-    let detail_viewport = panel
-        .detail
-        .as_ref()
-        .and_then(|detail| chart::detail_viewport(detail, selected, Some(visible_runs)));
-    if detail_viewport
-        .is_none_or(|viewport| selected.is_some_and(|selected| viewport.x != selected))
-        && let Some(overview) = panel.overview.as_ref()
-        && let Some(viewport) = chart::detail_viewport(overview, selected, Some(visible_runs))
-        && selected.is_none_or(|selected| viewport.x == selected)
-    {
-        return Some(TrackChartFrame {
-            snapshot: Arc::clone(overview),
-            revision: panel.overview_revision.saturating_mul(2).saturating_add(1),
-            viewport,
-            quality: CurveFrameQuality::Overview,
-        });
-    }
-    let detail = panel.detail.as_ref()?;
-    let detail_viewport = detail_viewport?;
+    // A detail read for a smaller selection must not hide a Run that is visible again.
+    let detail = panel.detail.as_ref().filter(|snapshot| {
+        selected.is_some_and(|range| {
+            snapshot.viewport.start() as f64 <= range.start()
+                && snapshot.viewport.end() as f64 >= range.end()
+        }) && panel.overview.as_ref().is_none_or(|overview| {
+            visible_runs
+                .iter()
+                .all(|run| overview.curve(run).is_none() || snapshot.curve(run).is_some())
+        })
+    });
+    let (snapshot, revision) = match detail {
+        Some(snapshot) => (snapshot, panel.detail_revision),
+        None => (panel.overview.as_ref()?, panel.overview_revision),
+    };
+    let viewport = chart::detail_viewport(snapshot, selected, Some(visible_runs))?;
     Some(TrackChartFrame {
-        snapshot: Arc::clone(detail),
-        revision: panel.detail_revision.saturating_mul(2),
-        viewport: detail_viewport,
-        quality: CurveFrameQuality::Detail,
+        snapshot: Arc::clone(snapshot),
+        revision,
+        viewport,
     })
 }
 
@@ -202,20 +191,14 @@ pub(crate) fn baseline_delta(
     snapshot: &CurveSnapshot,
     baseline: &RunRef,
     hover: &HoverPoint,
+    cursor_axis: f64,
 ) -> Option<f64> {
     if &hover.run_ref == baseline {
         return None;
     }
-    let curve = snapshot
-        .series
-        .iter()
-        .find(|curve| &curve.run_ref == baseline)?;
-    let point = curve
-        .chart_series
-        .as_ref()?
-        .points()
-        .iter()
-        .min_by_key(|point| (point.x as i64).abs_diff(hover.axis_value))?;
+    let curve = snapshot.curve(baseline)?;
+    // Compare both Runs at the cursor, even when their observations have different Steps.
+    let point = chart::nearest_sample(curve, cursor_axis)?;
     Some(hover.value - point.y)
 }
 

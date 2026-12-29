@@ -1,7 +1,11 @@
 # ADR 0005: Async Metric Reporting Admission
 
 ## Status
-Accepted.
+The bounded queue remains. The v2 throughput target, batch sizes, diagnostic
+API and removal of implicit Steps are historical. The current [Run API](../../README.md#quickstart)
+supports implicit Steps. [ADR 0017](0017-lock-run-terminal-intent.md) covers
+finalization and [ADR 0019](0019-append-only-metric-observations.md) supersedes
+the duplicate-Step and ordering rules below.
 
 ## Context
 PulseOn v2 targets 100k individual Python `run.log(...)` calls per second. That

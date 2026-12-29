@@ -9,16 +9,18 @@ use crate::data::query::{CurveSeriesSnapshot, CurveSnapshot};
 use crate::data::worker::Generation;
 use crate::desktop::{ClearLockedCursor, ZoomIn};
 use crate::workbench::AnalysisViews;
+use crate::workbench::panel_reads::{
+    PanelReadRequest, PanelReadSnapshot, PanelReadTag, SourceReadFailure,
+};
 use seex::{AlignmentViewport, EvidenceCompleteness, ProjectId, Run, RunId, RunStatus};
-use seex_plot::{AxisRange, DataPoint, Series, SeriesId};
+use seex_plot::{DataPoint, Series, SeriesId};
 
 #[test]
-fn detail_coverage_survives_contained_viewports_and_width_changes() {
+fn detail_coverage_survives_contained_viewports() {
     let mut views = AnalysisViews::default();
     let panel_id = views.select_active_metric(MetricKey::from_string("loss"));
     let detail = Arc::new(CurveSnapshot {
         viewport: AlignmentViewport::new(10, 90).expect("viewport should be valid"),
-        point_budget: 1_000,
         real_range: None,
         series: Vec::new(),
     });
@@ -31,7 +33,7 @@ fn detail_coverage_survives_contained_viewports_and_width_changes() {
         &panel_id,
         Generation(1),
         AlignmentViewport::new(20, 80).expect("viewport should be valid"),
-        2_000,
+        Vec::new(),
     );
     let retained = views
         .active_panel(&panel_id)
@@ -59,79 +61,234 @@ fn detail_coverage_survives_contained_viewports_and_width_changes() {
 
 #[test]
 fn metric_metadata_reports_run_and_drawable_counts() {
-    assert_eq!(metric_metadata(9, 0, 0, None, false), "0/9 runs · loading");
-    assert_eq!(metric_metadata(9, 3, 0, None, true), "3/9 runs · loading");
+    let mut views = AnalysisViews::default();
+    let id = views.select_active_metric(MetricKey::from_string("loss"));
+    let panel = views.active_panel_mut(&id).unwrap();
+    let curve = sampled_curve("first");
+    let mut missing = sampled_curve("missing");
+    missing.chart_series =
+        Some(Series::new(SeriesId::new(missing.run_ref.cache_key()).unwrap(), vec![]).unwrap());
+    missing.returned_point_count = 0;
+    missing.source_row_count = 0;
+    let runs = [curve.run_ref.clone(), missing.run_ref.clone()];
+    assert_eq!(metric_metadata(panel, &runs, None), "0/2 runs · loading");
+    panel.overview_coverage.extend(runs.clone());
+    let mut snapshot = CurveSnapshot {
+        viewport: AlignmentViewport::new(0, 10_230).unwrap(),
+        real_range: Some(AlignmentViewport::new(0, 10_230).unwrap()),
+        series: vec![curve, missing],
+    };
     assert_eq!(
-        metric_metadata(9, 9, 8, Some(CurveFrameQuality::Overview), false),
-        "9/9 runs · preview"
+        metric_metadata(panel, &runs, Some(&snapshot)),
+        "2/2 runs · sampled"
     );
+    panel.detail_generation = Some(Generation(1));
     assert_eq!(
-        metric_metadata(9, 9, 8, Some(CurveFrameQuality::Overview), true),
-        "9/9 runs · refining"
+        metric_metadata(panel, &runs, Some(&snapshot)),
+        "2/2 runs · refining"
     );
+    panel.detail_generation = None;
+    snapshot.series[0].source_row_count = snapshot.series[0].returned_point_count;
     assert_eq!(
-        metric_metadata(9, 9, 8, Some(CurveFrameQuality::Detail), false),
-        "9/9 runs · 8 drawable"
-    );
-    assert_eq!(
-        metric_metadata(9, 9, 8, Some(CurveFrameQuality::Detail), true),
-        "9/9 runs · refining"
+        metric_metadata(panel, &runs, Some(&snapshot)),
+        "2/2 runs · 1 drawable"
     );
 }
 
 #[test]
-fn passive_detail_uses_half_density_with_a_lower_cap() {
-    assert_eq!(detail_query_width(2_500, true), 2_500);
-    assert_eq!(detail_query_width(2_500, false), 1_024);
-    assert_eq!(detail_query_width(1_600, false), 800);
-    assert_eq!(detail_query_width(320, false), 256);
+fn overview_reads_batch_only_missing_runs_and_skip_pending_panels() {
+    let mut views = AnalysisViews::default();
+    let panel_id = views.select_active_metric(MetricKey::from_string("loss"));
+    let runs = ["first", "second", "third"].map(|id| {
+        RunRef::new(
+            DataSourceId::new("source").expect("valid alias"),
+            ProjectId::from_string("project"),
+            RunId::from_string(id),
+        )
+    });
+    let tracks = TrackViewport {
+        visible: 0..1,
+        overview: 0..1,
+    };
+    let requests = tracks.panel_reads(views.active(), &runs, None, false);
+    assert!(
+        matches!(requests.as_slice(), [(id, PanelReadRequest::Overview { runs: requested, .. })]
+        if id == &panel_id && requested == &runs)
+    );
+
+    views
+        .active_panel_mut(&panel_id)
+        .unwrap()
+        .overview_coverage
+        .insert(runs[1].clone());
+    let requests = tracks.panel_reads(views.active(), &runs, None, false);
+    assert!(
+        matches!(requests.as_slice(), [(_, PanelReadRequest::Overview { runs: requested, .. })]
+        if requested == &[runs[0].clone(), runs[2].clone()])
+    );
+
+    views.begin_active_panel_read(&panel_id, ReadKind::Overview, Generation(1));
+    assert!(
+        tracks
+            .panel_reads(views.active(), &runs, None, false)
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_failed_overview_waits_for_refresh_and_stale_results_cannot_replace_the_retry() {
+    let mut views = AnalysisViews::default();
+    let panel_id = views.select_active_metric(MetricKey::from_string("loss"));
+    let runs = [RunRef::new(
+        test_source_id(),
+        ProjectId::from_string("project"),
+        RunId::from_string("run"),
+    )];
+    let tracks = TrackViewport {
+        visible: 0..1,
+        overview: 0..1,
+    };
+    // Another track can already have established a shared viewport.
+    views
+        .active_mut()
+        .navigation
+        .set_timeline_home(AlignmentViewport::new(0, 100).unwrap());
+    let failed = PanelReadSnapshot {
+        tag: PanelReadTag {
+            view_id: views.active().view_id.clone(),
+            panel_id: panel_id.clone(),
+            generation: Generation(1),
+        },
+        requested_runs: runs.to_vec(),
+        curves: None,
+        inspector: None,
+        source_errors: vec![SourceReadFailure {
+            source_id: test_source_id(),
+            message: "unavailable".to_owned(),
+        }],
+    };
+    views.begin_active_panel_read(&panel_id, ReadKind::Overview, Generation(1));
+    assert!(views.complete_active_panel_read(ReadKind::Overview, failed.clone()));
+    assert!(
+        tracks
+            .panel_reads(views.active(), &runs, None, false)
+            .is_empty()
+    );
+    assert_eq!(
+        views.active_panel(&panel_id).unwrap().source_errors,
+        failed.source_errors
+    );
+
+    views.release_active_query_state();
+    assert!(matches!(
+        tracks
+            .panel_reads(views.active(), &runs, None, false)
+            .as_slice(),
+        [(_, PanelReadRequest::Overview { .. })]
+    ));
+    views.begin_active_panel_read(&panel_id, ReadKind::Overview, Generation(2));
+    assert!(!views.complete_active_panel_read(ReadKind::Overview, failed));
+    let panel = views.active_panel(&panel_id).unwrap();
+    assert!(panel.source_errors.is_empty());
+    assert_eq!(panel.overview_generation, Some(Generation(2)));
+}
+
+fn sampled_curve(id: &str) -> CurveSeriesSnapshot {
+    let run_ref = RunRef::new(
+        test_source_id(),
+        ProjectId::from_string("project"),
+        RunId::from_string(id),
+    );
+    let timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+    let points = (0..seex::MAX_CHART_POINTS)
+        .map(|index| DataPoint::new((index * 10) as f64, index as f64))
+        .collect::<Vec<_>>();
+    CurveSeriesSnapshot {
+        run: Run {
+            run_id: run_ref.run_id.clone(),
+            project_id: run_ref.project_id.clone(),
+            name: id.to_owned(),
+            status: RunStatus::Finished,
+            created_at: timestamp,
+            started_at: timestamp,
+            finished_at: Some(timestamp),
+        },
+        completeness: EvidenceCompleteness::Complete,
+        reasons: Vec::new(),
+        source_row_count: 10_231,
+        returned_point_count: points.len() as u64,
+        chart_series: Some(
+            Series::new(SeriesId::new(run_ref.cache_key()).unwrap(), points).unwrap(),
+        ),
+        run_ref,
+    }
+}
+
+#[test]
+fn baseline_delta_uses_the_cursor_not_the_other_runs_nearest_step() {
+    let curve = sampled_curve("baseline");
+    let baseline = curve.run_ref.clone();
+    let snapshot = CurveSnapshot {
+        viewport: AlignmentViewport::new(0, 10_230).unwrap(),
+        real_range: Some(AlignmentViewport::new(0, 10_230).unwrap()),
+        series: vec![curve],
+    };
+    let hover = HoverPoint {
+        run_ref: RunRef::new(
+            test_source_id(),
+            baseline.project_id.clone(),
+            RunId::from_string("sparse"),
+        ),
+        axis_value: 0,
+        value: 20.,
+        canvas_position: point(px(0.), px(0.)),
+        align_left: false,
+    };
+    // At 75 the baseline's nearest Step is 70 (value 7). The other Run only has Step 0.
+    assert_eq!(baseline_delta(&snapshot, &baseline, &hover, 75.), Some(13.));
+}
+
+#[test]
+fn a_partial_overview_only_refines_runs_that_loaded() {
+    let mut views = AnalysisViews::default();
+    let id = views.select_active_metric(MetricKey::from_string("loss"));
+    let viewport = AlignmentViewport::new(4_900, 5_100).unwrap();
+    views.active_mut().navigation.set_timeline_home(viewport);
+    let panel = views.active_panel_mut(&id).unwrap();
+    let curve = sampled_curve("loaded");
+    let runs = [
+        curve.run_ref.clone(),
+        RunRef::new(
+            DataSourceId::new("other-source").unwrap(),
+            curve.run.project_id.clone(),
+            RunId::from_string("failed"),
+        ),
+    ];
+    panel.overview_coverage.extend(runs.clone());
+    panel.overview = Some(Arc::new(CurveSnapshot {
+        viewport: AlignmentViewport::new(0, 10_230).unwrap(),
+        real_range: Some(AlignmentViewport::new(0, 10_230).unwrap()),
+        series: vec![curve],
+    }));
+    let tracks = TrackViewport {
+        visible: 0..1,
+        overview: 0..1,
+    };
+    let requests = tracks.panel_reads(views.active(), &runs, None, false);
+    assert!(
+        matches!(requests.as_slice(), [(_, PanelReadRequest::Detail {runs: requested, ..})]
+        if requested == &runs[..1])
+    );
 }
 
 #[test]
 fn covered_detail_with_sparse_window_still_needs_refinement() {
-    let run_ref = RunRef::new(
-        DataSourceId::new("source").expect("test source should be valid"),
-        ProjectId::from_string("project"),
-        RunId::from_string("run"),
-    );
-    let points = (0..2_500)
-        .map(|index| DataPoint::new(f64::from(index * 4), f64::from(index)))
-        .collect::<Vec<_>>();
+    let curve = sampled_curve("first");
+    let run_ref = curve.run_ref.clone();
     let detail = CurveSnapshot {
-        viewport: AlignmentViewport::new(0, 9_999).expect("detail viewport should be valid"),
-        point_budget: 2_500,
-        real_range: Some(AlignmentViewport::new(0, 9_996).expect("detail range should be valid")),
-        series: vec![CurveSeriesSnapshot {
-            run_ref: run_ref.clone(),
-            run: Run {
-                run_id: RunId::from_string("run"),
-                project_id: ProjectId::from_string("project"),
-                name: "run".to_owned(),
-                status: RunStatus::Finished,
-                created_at: "2026-01-01T00:00:00Z"
-                    .parse()
-                    .expect("timestamp should be valid"),
-                started_at: "2026-01-01T00:00:00Z"
-                    .parse()
-                    .expect("timestamp should be valid"),
-                finished_at: Some(
-                    "2026-01-01T00:00:00Z"
-                        .parse()
-                        .expect("timestamp should be valid"),
-                ),
-            },
-            completeness: EvidenceCompleteness::Complete,
-            reasons: Vec::new(),
-            source_row_count: 10_000,
-            returned_point_count: points.len() as u64,
-            chart_series: Some(
-                Series::new(
-                    SeriesId::new(run_ref.cache_key()).expect("series id should be valid"),
-                    points,
-                )
-                .expect("detail series should be valid"),
-            ),
-        }],
+        viewport: AlignmentViewport::new(0, 10_230).unwrap(),
+        real_range: Some(AlignmentViewport::new(0, 10_230).unwrap()),
+        series: vec![curve],
     };
     let mut views = AnalysisViews::default();
     views.active_mut().runs = vec![run_ref.clone()];
@@ -141,35 +298,61 @@ fn covered_detail_with_sparse_window_still_needs_refinement() {
         .expect("metric panel should exist")
         .detail = Some(Arc::new(detail));
     let viewport = AlignmentViewport::new(4_900, 5_100).expect("viewport should be valid");
-    let selected = AxisRange::new(4_900., 5_100.).expect("selection should be valid");
 
     assert!(panel_detail_needs_query(
         views
             .active_panel(&panel_id)
             .expect("metric panel should exist"),
         viewport,
-        1_000,
-        selected,
         std::slice::from_ref(&run_ref),
     ));
 
     let panel = views
         .active_panel_mut(&panel_id)
         .expect("metric panel should exist");
-    panel.requested_detail_viewport = Some(viewport);
-    panel.logical_width = 1_000;
+    panel.detail_request = Some((viewport, vec![run_ref.clone()]));
     assert!(!panel_detail_needs_query(
         panel,
         viewport,
-        1_000,
-        selected,
         std::slice::from_ref(&run_ref),
     ));
 }
 
+#[test]
+fn showing_a_cached_run_after_zoom_does_not_hide_it_behind_a_one_run_detail() {
+    let mut views = AnalysisViews::default();
+    let panel_id = views.select_active_metric(MetricKey::from_string("loss"));
+    let panel = views.active_panel_mut(&panel_id).unwrap();
+    let first = sampled_curve("first");
+    let second = sampled_curve("second");
+    let runs = [first.run_ref.clone(), second.run_ref.clone()];
+    let home = AlignmentViewport::new(0, 10_230).unwrap();
+    let viewport = AlignmentViewport::new(4_900, 5_100).unwrap();
+    panel.overview_coverage.extend(runs.clone());
+    panel.overview = Some(Arc::new(CurveSnapshot {
+        viewport: home,
+        real_range: Some(home),
+        series: vec![first.clone(), second],
+    }));
+    panel.detail_request = Some((viewport, runs[..1].to_vec()));
+    panel.detail = Some(Arc::new(CurveSnapshot {
+        viewport,
+        real_range: Some(viewport),
+        series: vec![first],
+    }));
+    let selected = Some(seex_plot::AxisRange::new(4_900., 5_100.).unwrap());
+    assert!(!panel_detail_needs_query(panel, viewport, &runs[..1]));
+    let frame = track_chart_frame(panel, selected, &runs).unwrap();
+    assert_eq!(frame.snapshot.series.len(), 2);
+    assert!(panel_detail_needs_query(panel, viewport, &runs));
+    // Even a partially failed second read counts as tried: do not spin.
+    panel.detail_request = Some((viewport, runs.to_vec()));
+    assert!(!panel_detail_needs_query(panel, viewport, &runs));
+}
+
 #[gpui::test]
-fn metric_rows_ignore_unavailable_selections(cx: &mut TestAppContext) {
-    let (root, _, _) = fixture_with_complete_runs(1, 9);
+fn metric_rows_ignore_unavailable_and_excess_restored_selections(cx: &mut TestAppContext) {
+    let (root, _, _) = fixture_with_complete_runs(1, 17);
     cx.executor().allow_parking();
     let (window, mut cx) = open_viewer_with_configured_source(cx, root.path().to_path_buf());
     wait_for_viewer(window, &cx, source_catalog_loaded);
@@ -199,8 +382,8 @@ fn metric_rows_ignore_unavailable_selections(cx: &mut TestAppContext) {
                     )
                 })
                 .collect::<Vec<_>>();
-            assert_eq!(selected_runs.len(), 9);
-            selected_runs.push(ghost.clone());
+            assert_eq!(selected_runs.len(), 17);
+            selected_runs.insert(0, ghost.clone());
             viewer.session.update(cx, |session, session_cx| {
                 session.views.active_mut().runs = selected_runs;
                 session.publish_snapshot();
@@ -214,10 +397,10 @@ fn metric_rows_ignore_unavailable_selections(cx: &mut TestAppContext) {
     let panel_id = MetricPanelId::from_string("metric-0");
     window
         .read_with(&cx, |viewer, cx| {
-            assert_eq!(viewer.session_snapshot(cx).views.active().runs.len(), 10);
+            assert_eq!(viewer.session_snapshot(cx).views.active().runs.len(), 18);
             assert_eq!(
                 viewer.workspace.read(cx).metric_row_counts(&panel_id),
-                Some((9, 9)),
+                Some((16, 16)),
             );
         })
         .expect("viewer should remain open");
@@ -266,6 +449,53 @@ fn metric_without_drawable_evidence_renders_an_empty_chart(cx: &mut TestAppConte
             .expect("viewer should remain open"),
         Some((1, 0)),
     );
+}
+
+#[gpui::test]
+fn replacing_a_source_reads_identically_named_curves_from_the_new_store(cx: &mut TestAppContext) {
+    let (first, project, run) = fixture_with_extent(10);
+    let (second, _, _) = fixture_with_extent(20);
+    cx.executor().allow_parking();
+    let (window, mut cx) = open_viewer_with_configured_source(cx, first.path().to_owned());
+    let document = saved_workbench(test_source_id().alias().clone(), project, vec![run], "loss");
+    window
+        .update(&mut cx, |viewer, _, cx| {
+            viewer.restore_toml_workbench(document, cx)
+        })
+        .unwrap();
+    let shows = |end: i64| {
+        move |viewer: &ViewerApp, cx: &App| {
+            let session = viewer.session_snapshot(cx);
+            let panel = &session.views.active().panels[0];
+            panel
+                .overview
+                .as_ref()
+                .and_then(|s| s.real_range)
+                .map(|r| r.end())
+                == Some(end)
+                && panel
+                    .inspector
+                    .as_ref()
+                    .and_then(|s| s.runs.first())
+                    .and_then(|r| r.summary.as_ref())
+                    .map(|s| s.last_step.value())
+                    == Some(end)
+        }
+    };
+    wait_for_viewer(window, &cx, shows(10));
+    let replacement = configured_source("test-source", second.path());
+    window
+        .update(&mut cx, |viewer, _, cx| {
+            let runs = viewer.active_visible_runs(cx);
+            viewer.session.update(cx, |session, cx| {
+                session.replace_sources(vec![replacement], &runs, cx);
+                let panel = &session.views.active().panels[0];
+                assert!(panel.overview.is_none() && panel.inspector.is_none());
+                assert!(panel.overview_coverage.is_empty());
+            });
+        })
+        .unwrap();
+    wait_for_viewer(window, &cx, shows(20));
 }
 
 #[gpui::test]
@@ -324,7 +554,7 @@ fn shared_timeline_unions_extents_from_multiple_sources(cx: &mut TestAppContext)
             viewer.select_metric(MetricKey::from_string("loss"), cx);
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         viewer
             .session_snapshot(cx)
             .views
@@ -376,13 +606,12 @@ fn metrics_appended_after_initial_layout_all_receive_preview(cx: &mut TestAppCon
                     .workspace
                     .read(cx)
                     .track_viewport
-                    .borrow()
                     .visible
                     .contains(&1)
             );
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         viewer.session_snapshot(cx).views.active().panels.len() == 2
             && viewer
                 .session_snapshot(cx)
@@ -685,7 +914,7 @@ fn hover_frames_reuse_static_metric_chart_preparation(cx: &mut TestAppContext) {
             }
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         viewer.workspace.read(cx).track_charts.len() == 3
             && viewer
                 .session_snapshot(cx)
@@ -862,7 +1091,7 @@ fn zooming_keeps_overview_frames_when_detail_is_unnecessary(cx: &mut TestAppCont
             viewer.select_metric(MetricKey::from_string("metric-2"), cx);
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         viewer.session_snapshot(cx).views.active().panels.len() == 3
             && viewer
                 .session_snapshot(cx)
@@ -876,11 +1105,11 @@ fn zooming_keeps_overview_frames_when_detail_is_unnecessary(cx: &mut TestAppCont
     window
         .update(&mut cx, |viewer, _, cx| {
             zoom_session_navigation(viewer, 2., cx);
-            viewer.request_detail(cx);
+            viewer.request_panel_curves(cx);
             cx.notify();
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         viewer
             .session_snapshot(cx)
             .views
@@ -1020,7 +1249,7 @@ fn zooming_keeps_overview_frames_when_detail_is_unnecessary(cx: &mut TestAppCont
 
     cx.executor().advance_clock(Duration::from_millis(101));
     cx.run_until_parked();
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         !viewer.workspace.read(cx).metric_repaint_pending
             && viewer
                 .session_snapshot(cx)
@@ -1241,10 +1470,10 @@ fn track_scheduler_queries_and_prepares_only_visible_metrics(cx: &mut TestAppCon
             }
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         let workspace = viewer.workspace.read(cx);
-        let schedule = workspace.track_viewport.borrow();
-        !schedule.visible.is_empty() && schedule.physical_width > 0
+        let schedule = &workspace.track_viewport;
+        !schedule.visible.is_empty()
     });
     wait_for_viewer(window, &cx, |viewer, cx| {
         let session = viewer.session_snapshot(cx);
@@ -1257,9 +1486,9 @@ fn track_scheduler_queries_and_prepares_only_visible_metrics(cx: &mut TestAppCon
                 .is_some_and(|panel| panel.overview.is_some())
             && view.panels.iter().any(|panel| panel.overview.is_some())
     });
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         let workspace = viewer.workspace.read(cx);
-        let schedule = workspace.track_viewport.borrow();
+        let schedule = &workspace.track_viewport;
         let view = viewer.session_snapshot(cx);
         let view = view.views.active();
         let retained = view
@@ -1286,7 +1515,7 @@ fn track_scheduler_queries_and_prepares_only_visible_metrics(cx: &mut TestAppCon
     let (visible, detail_count, chart_count) = window
         .read_with(&cx, |viewer, cx| {
             let workspace = viewer.workspace.read(cx);
-            let schedule = workspace.track_viewport.borrow().clone();
+            let schedule = workspace.track_viewport.clone();
             (
                 schedule.visible,
                 viewer
@@ -1314,9 +1543,9 @@ fn track_scheduler_queries_and_prepares_only_visible_metrics(cx: &mut TestAppCon
             cx.notify();
         })
         .expect("viewer should remain open");
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         let workspace = viewer.workspace.read(cx);
-        let schedule = workspace.track_viewport.borrow();
+        let schedule = &workspace.track_viewport;
         let view = viewer.session_snapshot(cx);
         let view = view.views.active();
         schedule.visible.contains(&9)
@@ -1344,9 +1573,9 @@ fn track_scheduler_queries_and_prepares_only_visible_metrics(cx: &mut TestAppCon
         .expect("viewer should remain open");
     cx.executor().advance_clock(Duration::from_millis(101));
     cx.run_until_parked();
-    wait_for_viewer_with_app(window, &cx, |viewer, cx| {
+    wait_for_viewer(window, &cx, |viewer, cx| {
         let workspace = viewer.workspace.read(cx);
-        let schedule = workspace.track_viewport.borrow();
+        let schedule = &workspace.track_viewport;
         viewer.session_snapshot(cx).views.active().panels[schedule.visible.clone()]
             .iter()
             .all(|panel| panel.overview.is_some())
@@ -1503,7 +1732,7 @@ fn keyboard_zoom_reprojects_overview_without_unnecessary_detail(cx: &mut TestApp
                 panel.detail.is_some(),
                 panel.detail_generation,
                 panel.detail_revision,
-                panel.requested_detail_viewport,
+                panel.detail_request,
                 viewer
                     .active_navigation(cx)
                     .brush()

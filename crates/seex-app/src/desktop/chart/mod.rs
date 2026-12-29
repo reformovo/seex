@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
-use crate::data::query::CurveSnapshot;
+use crate::data::query::{CurveSeriesSnapshot, CurveSnapshot};
 use crate::domain::RunRef;
 use gpui::{Bounds, Path, Pixels, Point, Rgba, WindowAppearance, point, px};
 use seex_plot::{
-    AxisRange, BrushState, CanvasSize, LinearScale, PathCache, ScreenPoint, Viewport,
+    AxisRange, BrushState, CanvasSize, DataPoint, LinearScale, ScreenPoint, Viewport,
     hit_test_point,
 };
 
@@ -20,27 +20,31 @@ pub(in crate::desktop::app) use canvas::{
 pub(in crate::desktop::app) use detail::{
     BrushDragTarget, DetailChart, HoverPoint, OverviewChart, cached_detail_chart,
 };
-#[cfg(feature = "test-support")]
-use projection::projected_point;
 use projection::{axis_at, compact_render_points, overview_viewport, solid_polyline_path};
 pub(in crate::desktop::app) use projection::{detail_viewport, series_color_index};
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(in crate::desktop::app) fn nearest_sample(
+    curve: &CurveSeriesSnapshot,
+    axis: f64,
+) -> Option<DataPoint> {
+    let points = curve.chart_series.as_ref()?.points();
+    let after = points.partition_point(|point| point.x < axis);
+    points[after.saturating_sub(1)..(after + 1).min(points.len())]
+        .iter()
+        .min_by(|left, right| (left.x - axis).abs().total_cmp(&(right.x - axis).abs()))
+        .copied()
+}
+
+#[derive(PartialEq)]
 struct GpuiPathKey {
     revision: u64,
-    viewport: [u64; 4],
-    bounds: [u32; 4],
-    dark: bool,
+    viewport: Viewport,
+    bounds: Bounds<Pixels>,
     highlighted: bool,
 }
 
 #[derive(Default)]
 pub struct ChartAdapter {
-    #[cfg(feature = "test-support")]
-    detail_painted: Option<(u64, Viewport, usize)>,
-    #[cfg(feature = "test-support")]
-    detail_prepaint: Option<(Bounds<Pixels>, Bounds<Pixels>)>,
-    detail_projection_cache: PathCache,
     detail_gpui_paths: HashMap<String, CachedGpuiPath>,
     detail_bounds: Option<Bounds<Pixels>>,
     overview_bounds: Option<Bounds<Pixels>>,
@@ -48,19 +52,9 @@ pub struct ChartAdapter {
     detail_prepare_count: usize,
 }
 
-#[cfg_attr(
-    all(not(test), feature = "test-support"),
-    expect(dead_code, reason = "release test-support reads retained geometry")
-)]
 struct CachedGpuiPath {
     key: GpuiPathKey,
     path: Path<Pixels>,
-    #[cfg(feature = "test-support")]
-    projected_points: u64,
-    #[cfg(feature = "test-support")]
-    compacted_points: u64,
-    #[cfg(feature = "test-support")]
-    path_vertices: u64,
 }
 
 struct PreparedChart {
@@ -81,26 +75,6 @@ struct RenderRuns<'a> {
 }
 
 impl ChartAdapter {
-    pub fn warm_projection(
-        &mut self,
-        snapshot: &CurveSnapshot,
-        revision: u64,
-        viewport: Viewport,
-        canvas: CanvasSize,
-        visible_runs: &[RunRef],
-    ) {
-        for series in snapshot
-            .series
-            .iter()
-            .filter(|curve| visible_runs.contains(&curve.run_ref))
-            .filter_map(|curve| curve.chart_series.as_ref())
-        {
-            let _ = self
-                .detail_projection_cache
-                .path_for(series, revision, viewport, canvas);
-        }
-    }
-
     fn prepare(
         &mut self,
         snapshot: &CurveSnapshot,
@@ -116,25 +90,14 @@ impl ChartAdapter {
         }
         let theme = ViewerTheme::for_appearance(appearance);
         self.detail_bounds = Some(bounds);
-        let removed = self
-            .detail_gpui_paths
-            .keys()
-            .filter(|cache_id| {
-                !snapshot.series.iter().any(|curve| {
-                    curve
-                        .chart_series
-                        .as_ref()
-                        .is_some_and(|series| series.id().as_str() == cache_id.as_str())
-                })
+        self.detail_gpui_paths.retain(|id, _| {
+            snapshot.series.iter().any(|curve| {
+                curve
+                    .chart_series
+                    .as_ref()
+                    .is_some_and(|series| series.id().as_str() == id)
             })
-            .cloned()
-            .collect::<Vec<_>>();
-        for cache_id in removed {
-            self.detail_gpui_paths.remove(&cache_id);
-            if let Ok(series_id) = seex_plot::SeriesId::new(cache_id) {
-                self.detail_projection_cache.invalidate_series(&series_id);
-            }
-        }
+        });
         let Ok(canvas) =
             CanvasSize::new(f64::from(bounds.size.width), f64::from(bounds.size.height))
         else {
@@ -159,40 +122,20 @@ impl ChartAdapter {
             let highlighted = baseline || emphasized;
             let key = GpuiPathKey {
                 revision,
-                viewport: [
-                    viewport.x.start().to_bits(),
-                    viewport.x.end().to_bits(),
-                    viewport.y.start().to_bits(),
-                    viewport.y.end().to_bits(),
-                ],
-                bounds: [
-                    f32::from(bounds.origin.x).to_bits(),
-                    f32::from(bounds.origin.y).to_bits(),
-                    f32::from(bounds.size.width).to_bits(),
-                    f32::from(bounds.size.height).to_bits(),
-                ],
-                dark: theme.dark,
+                viewport,
+                bounds,
                 highlighted,
             };
-            let projection_cache = &mut self.detail_projection_cache;
-            let gpui_paths = &mut self.detail_gpui_paths;
             let cache_id = series.id().as_str();
-            let path = if let Some(cached) = gpui_paths.get(cache_id)
+            let path = if let Some(cached) = self.detail_gpui_paths.get(cache_id)
                 && cached.key == key
             {
-                // PERF: GPUI consumes Path during paint, so retaining cached commands
-                // requires a clone but still avoids projection and PathBuilder work.
                 cached.path.clone()
             } else {
-                let Ok(points) = projection_cache.path_for(series, revision, viewport, canvas)
-                else {
+                let Ok(points) = seex_plot::build_path(series, viewport, canvas) else {
                     continue;
                 };
-                #[cfg(feature = "test-support")]
-                let projected_points = points.len() as u64;
                 let points = compact_render_points(&points, RENDER_BUCKET_WIDTH);
-                #[cfg(feature = "test-support")]
-                let compacted_points = points.len() as u64;
                 let width = px(if highlighted {
                     HIGHLIGHTED_CURVE_STROKE_WIDTH
                 } else {
@@ -201,19 +144,11 @@ impl ChartAdapter {
                 let Some(path) = solid_polyline_path(&points, bounds, width) else {
                     continue;
                 };
-                #[cfg(feature = "test-support")]
-                let path_vertices = solid_path_vertices(&points, bounds);
-                gpui_paths.insert(
+                self.detail_gpui_paths.insert(
                     cache_id.to_owned(),
                     CachedGpuiPath {
                         key,
                         path: path.clone(),
-                        #[cfg(feature = "test-support")]
-                        projected_points,
-                        #[cfg(feature = "test-support")]
-                        compacted_points,
-                        #[cfg(feature = "test-support")]
-                        path_vertices,
                     },
                 );
                 path
@@ -231,33 +166,6 @@ impl ChartAdapter {
             paths.push((path, color));
         }
         PreparedChart { paths, theme }
-    }
-
-    #[cfg(feature = "test-support")]
-    #[cfg_attr(
-        all(not(test), feature = "test-support"),
-        expect(dead_code, reason = "release test-support reads retained geometry")
-    )]
-    pub fn resource_snapshot(&self) -> crate::performance::CurveResourceSnapshot {
-        crate::performance::CurveResourceSnapshot {
-            projected_points: self
-                .detail_gpui_paths
-                .values()
-                .map(|cached| cached.projected_points)
-                .sum(),
-            compacted_points: self
-                .detail_gpui_paths
-                .values()
-                .map(|cached| cached.compacted_points)
-                .sum(),
-            path_vertices: self
-                .detail_gpui_paths
-                .values()
-                .map(|cached| cached.path_vertices)
-                .sum(),
-            path_entries: self.detail_gpui_paths.len() as u64,
-            ..crate::performance::CurveResourceSnapshot::default()
-        }
     }
 
     pub fn hit_test(
@@ -330,17 +238,7 @@ impl ChartAdapter {
             .iter()
             .filter(|curve| visible_runs.contains(&curve.run_ref))
             .filter_map(|curve| {
-                let series = curve.chart_series.as_ref()?;
-                let points = series.points();
-                let after = points.partition_point(|point| point.x < axis);
-                let start = after.saturating_sub(1);
-                let end = after.saturating_add(1).min(points.len());
-                let point_index = (start..end).min_by(|left, right| {
-                    (points[*left].x - axis)
-                        .abs()
-                        .total_cmp(&(points[*right].x - axis).abs())
-                })?;
-                let sample = points.get(point_index)?;
+                let sample = nearest_sample(curve, axis)?;
                 Some(HoverPoint {
                     run_ref: curve.run_ref.clone(),
                     axis_value: sample.x as i64,
@@ -423,23 +321,6 @@ impl ChartAdapter {
             None
         }
     }
-}
-
-#[cfg(feature = "test-support")]
-fn solid_path_vertices(points: &[ScreenPoint], bounds: Bounds<Pixels>) -> u64 {
-    let mut vertices = 0;
-    let mut has_previous = false;
-    for segment in points.windows(2) {
-        let start = projected_point(bounds, segment[0]);
-        let end = projected_point(bounds, segment[1]);
-        let length = f32::from(end.x - start.x).hypot(f32::from(end.y - start.y));
-        if length <= f32::EPSILON {
-            continue;
-        }
-        vertices += if has_previous { 12 } else { 6 };
-        has_previous = true;
-    }
-    vertices
 }
 
 #[cfg(test)]

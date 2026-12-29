@@ -13,9 +13,10 @@ use crate::model::metric::{MetricKey, Step};
 use crate::model::run::{RunId, RunStatus};
 use crate::model::types::{Project, ProjectId};
 use crate::storage::ProjectCreateGuard;
-use crate::storage::config::resolve_init_config;
+use crate::storage::config::resolve_storage_config;
 
 const DEFAULT_METRIC_QUEUE_CAPACITY: usize = 65_536;
+const MAX_METRIC_QUEUE_CAPACITY: usize = 1_048_576;
 const MAX_METRICS_PER_LOG: usize = 8_192;
 
 /// Builder for a native writer [`Client`].
@@ -65,24 +66,17 @@ impl ClientBuilder {
     /// Returns [`Error::Configuration`] for invalid effective configuration or
     /// [`Error::Storage`] when the native store cannot be opened.
     pub fn open(self) -> Result<Client> {
-        let capacity =
-            i64::try_from(self.metric_queue_capacity).map_err(|_| Error::Configuration)?;
-        let resolved = resolve_init_config(
+        if !(1..=MAX_METRIC_QUEUE_CAPACITY).contains(&self.metric_queue_capacity) {
+            return Err(Error::Configuration);
+        }
+        let config = resolve_storage_config(
             &self.root_path,
-            self.data_path,
             self.catalog_backend.map(CatalogBackend::as_name),
             self.catalog_path,
-            capacity,
+            self.data_path,
         )
         .map_err(|_| Error::Configuration)?;
-        let inner = NativeClient::open_with_catalog_backend_storage_config(
-            &self.root_path,
-            resolved.catalog_backend,
-            resolved.catalog_path,
-            resolved.data_path,
-            resolved.metric_queue_capacity,
-        )
-        .map_err(Error::from)?;
+        let inner = NativeClient::open_with_config(config, self.metric_queue_capacity)?;
         Ok(Client {
             inner: Arc::new(inner),
             run_states: Mutex::new(HashMap::new()),

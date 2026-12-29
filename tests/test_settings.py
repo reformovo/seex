@@ -28,15 +28,31 @@ def test_settings_reject_invalid_queue_capacity(capacity: int) -> None:
         seex.Settings(metric_queue_capacity=capacity)
 
 
-def test_settings_rejects_legacy_duckdb_catalog_backend() -> None:
+@pytest.mark.parametrize("backend", ["duckdb", "postgres"])
+def test_settings_reject_non_sqlite_catalogs(backend: str) -> None:
     with pytest.raises(ValueError, match="catalog_backend must be 'sqlite'"):
-        seex.Settings(catalog_backend="duckdb")  # type: ignore[reportArgumentType]
+        seex.Settings(catalog_backend=backend)  # type: ignore[reportArgumentType]
 
 
-def test_init_rejects_remote_data_path(tmp_path: pathlib.Path) -> None:
+@pytest.mark.parametrize(
+    "settings",
+    [
+        seex.Settings(data_path="s3://bucket/seex"),
+        seex.Settings(data_path="http://bucket/seex"),
+        seex.Settings(catalog_path="s3://bucket/catalog.ducklake"),
+    ],
+)
+def test_init_rejects_remote_storage_paths(tmp_path: pathlib.Path, settings: seex.Settings) -> None:
     with pytest.raises(seex.InvalidConfigurationError, match="configuration is invalid"):
-        seex.init(
-            project="project-1",
-            dir=tmp_path,
-            settings=seex.Settings(data_path="s3://bucket/seex"),
-        )
+        seex.init(dir=tmp_path, settings=settings)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("root", ["s3://bucket/runs", pathlib.Path("s3://bucket/runs")])
+def test_init_rejects_remote_root_before_creating_a_store(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch, root: str | pathlib.Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(seex.InvalidConfigurationError, match="configuration is invalid"):
+        seex.init(dir=root)
+    assert not list(tmp_path.iterdir())

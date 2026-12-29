@@ -1,17 +1,14 @@
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::data::query::CurveAxis;
 use crate::domain::RunRef;
-use crate::workbench::MetricPanel;
 use crate::workbench::panel_reads::MetricPanelId;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, IntoElement, ListAlignment, ListState, Render, Task,
     Window, div, list, prelude::*, px,
 };
-use seex::AlignmentAxis;
 use seex::MetricKey;
 
 use super::chart::HoverPoint;
@@ -29,12 +26,9 @@ pub(crate) struct AnalysisWorkspace {
     pub overview_chart: gpui::Entity<chart::OverviewChart>,
     pub track_charts: HashMap<MetricPanelId, gpui::Entity<chart::DetailChart>>,
     pub track_hovers: HashMap<MetricPanelId, HoverPoint>,
-    pub track_rows: Vec<MetricTrackRowSnapshot>,
     pub metric_scroll: ListState,
     pub metric_resize: Option<MetricResize>,
-    pub track_viewport: Rc<RefCell<TrackViewport>>,
-    pub overview_logical_width: f32,
-    pub overview_width: u32,
+    pub track_viewport: TrackViewport,
     pub drag: Option<DragGesture>,
     pub zoom_task: Option<Task<()>>,
     pub metric_repaint_pending: bool,
@@ -54,12 +48,10 @@ pub(crate) enum AnalysisWorkspaceEvent {
     DismissOtherPopovers,
     ShowInspector(MetricPanelId),
     RequestDetail,
-    RequestOverview,
     VisibleCurvesChanged {
         details: Vec<MetricPanelId>,
         overviews: Vec<MetricPanelId>,
     },
-    ScheduleReads(Vec<ScheduledPanelRead>),
     Interaction(WorkspaceInteractionEvent),
 }
 
@@ -96,12 +88,9 @@ impl AnalysisWorkspace {
             overview_chart,
             track_charts: HashMap::new(),
             track_hovers: HashMap::new(),
-            track_rows: Vec::new(),
             metric_scroll,
             metric_resize: None,
-            track_viewport: Rc::new(RefCell::new(TrackViewport::default())),
-            overview_logical_width: 1_000.,
-            overview_width: 1_000,
+            track_viewport: TrackViewport::default(),
             drag: None,
             zoom_task: None,
             metric_repaint_pending: false,
@@ -116,47 +105,21 @@ impl AnalysisWorkspace {
         }
     }
 
-    pub(crate) fn update_overview_widths(
-        &mut self,
-        logical_width: f32,
-        physical_width: u32,
-        cx: &mut Context<Self>,
-    ) {
-        if self.overview_logical_width == logical_width && self.overview_width == physical_width {
-            return;
-        }
-        let query_width_changed = self.overview_logical_width != logical_width;
-        self.overview_logical_width = logical_width;
-        self.overview_width = physical_width;
-        let mut viewport = self.track_viewport.borrow_mut();
-        viewport.logical_width_bits = logical_width.max(1.).to_bits();
-        viewport.physical_width = physical_width.max(1);
-        drop(viewport);
-        if query_width_changed {
-            cx.emit(AnalysisWorkspaceEvent::RequestOverview);
-        }
-        cx.notify();
-    }
-
     pub(crate) fn sync(
         &mut self,
         snapshot: Arc<SessionSnapshot>,
         interaction: InteractionSnapshot,
-        visible_runs: Vec<RunRef>,
         available_metrics: Vec<MetricKey>,
         sidebar_visible: bool,
         sidebar_width: gpui::Pixels,
     ) {
+        let panel_count = snapshot.views.active().panels.len();
+        self.visible_runs = snapshot.chart_runs().cloned().collect();
         self.snapshot = Some(snapshot);
         self.interaction = interaction;
-        self.visible_runs = visible_runs;
         self.available_metrics = available_metrics;
         self.sidebar_visible = sidebar_visible;
         self.sidebar_width = sidebar_width;
-        let panel_count = self
-            .snapshot
-            .as_ref()
-            .map_or(0, |snapshot| snapshot.views.active().panels.len());
         if self.metric_scroll.item_count() != panel_count {
             self.metric_scroll.reset(panel_count);
         }
@@ -169,14 +132,8 @@ impl AnalysisWorkspace {
     }
 
     fn curve_axis(&self) -> CurveAxis {
-        match self
-            .active_navigation()
-            .map(crate::domain::ViewNavigation::axis)
-            .unwrap_or(AlignmentAxis::Step)
-        {
-            AlignmentAxis::Step => CurveAxis::Step,
-            AlignmentAxis::ElapsedTime => CurveAxis::ElapsedTime,
-        }
+        self.active_navigation()
+            .map_or(CurveAxis::Step, crate::domain::ViewNavigation::axis)
     }
 
     fn hover_cursor_axis(&self) -> Option<f64> {
@@ -198,16 +155,11 @@ pub(super) use ruler::*;
 pub(super) use tracks::*;
 
 impl ViewerApp {
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn active_navigation(&self, cx: &App) -> crate::domain::ViewNavigation {
         self.session_snapshot(cx).views.active().navigation.clone()
     }
 
-    pub(super) fn curve_axis(&self, cx: &App) -> CurveAxis {
-        match self.active_navigation(cx).axis() {
-            AlignmentAxis::Step => CurveAxis::Step,
-            AlignmentAxis::ElapsedTime => CurveAxis::ElapsedTime,
-        }
-    }
     pub(super) fn interaction_snapshot(&self, cx: &App) -> InteractionSnapshot {
         self.interaction.read(cx).snapshot()
     }
@@ -235,16 +187,10 @@ impl ViewerApp {
             AnalysisWorkspaceEvent::ShowInspector(panel_id) => {
                 self.show_metric_inspector(panel_id, cx);
             }
-            AnalysisWorkspaceEvent::RequestDetail => self.request_detail(cx),
-            AnalysisWorkspaceEvent::RequestOverview => {
-                self.request_overview(cx);
-                self.request_detail(cx);
-            }
+            AnalysisWorkspaceEvent::RequestDetail => self.request_panel_curves(cx),
             AnalysisWorkspaceEvent::VisibleCurvesChanged { details, overviews } => {
                 self.retain_active_panel_curves(details, overviews, cx);
-            }
-            AnalysisWorkspaceEvent::ScheduleReads(requests) => {
-                self.submit_scheduled_panel_reads(requests, cx);
+                self.sync_child_snapshots(cx);
             }
             AnalysisWorkspaceEvent::Interaction(interaction_event) => {
                 let (changed, hovered_panel_changed) =
@@ -279,7 +225,7 @@ impl ViewerApp {
                         WorkspaceInteractionEvent::TrackPointerHover(Some(_))
                     )
                 {
-                    self.request_detail(cx);
+                    self.request_panel_curves(cx);
                 }
                 if changed {
                     cx.notify();
@@ -295,8 +241,10 @@ impl AnalysisWorkspace {
         let Some(session) = self.snapshot.clone() else {
             return div();
         };
-        let panels: Rc<[MetricPanel]> = session.views.active().panels.clone().into();
-        let selected = panels
+        let selected = session
+            .views
+            .active()
+            .panels
             .iter()
             .map(|panel| panel.metric_key.clone())
             .collect::<HashSet<_>>();
@@ -333,8 +281,7 @@ impl AnalysisWorkspace {
             });
         let scroll = self.metric_scroll.clone();
         let workspace = cx.entity().downgrade();
-        let viewport_sync_pending = Rc::new(Cell::new(false));
-        let track_rows: Rc<[MetricTrackRowSnapshot]> = self.track_rows.clone().into();
+        let viewport_sync_pending = Cell::new(false);
         div()
             .flex_1()
             .h_full()
@@ -397,18 +344,17 @@ impl AnalysisWorkspace {
                                     });
                                 });
                             }
-                            track_rows.get(index).map_or_else(
-                                || div().into_any_element(),
-                                |row| {
-                                    AnalysisWorkspace::render_metric_row(
-                                        row.clone(),
+                            workspace
+                                .upgrade()
+                                .map_or_else(div, |entity| {
+                                    entity.read(cx).render_metric_row(
+                                        index,
                                         workspace.clone(),
                                         theme,
                                         cx,
                                     )
-                                    .into_any_element()
-                                },
-                            )
+                                })
+                                .into_any_element()
                         })
                         .size_full(),
                     )

@@ -303,8 +303,6 @@ fn inspector_sort_preserves_roles_and_cycles_numeric_order() {
 #[cfg(feature = "test-support")]
 mod inspector;
 #[cfg(feature = "test-support")]
-mod performance;
-#[cfg(feature = "test-support")]
 mod persistence;
 #[cfg(feature = "test-support")]
 mod shell;

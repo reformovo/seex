@@ -14,10 +14,11 @@ interactive way to view, pan, zoom, and compare multi-run training curves. The
 Parquet schema is the long-term product boundary, and Core intentionally avoids
 plotting dependencies.
 
-`docs/drafts/gpui-curve-viewer-spike.md` evaluated GPUI, egui, and a browser/Tauri
-route. GPUI is the stronger candidate for a polished native desktop analysis
+The curve viewer spike evaluated GPUI, egui, and a browser/Tauri route.
+GPUI is the stronger candidate for a polished native desktop analysis
 workbench; egui is simpler for prototypes; a browser/Tauri core is the safer route
 only if cross-platform browser delivery is a first-release requirement.
+[Archived curve viewer spike](https://github.com/reformovo/seex/blob/v0.1.0-beta.7/docs/drafts/gpui-curve-viewer-spike.md).
 
 ## Decision
 PulseOn's interactive analysis experience is desktop-first. The next major

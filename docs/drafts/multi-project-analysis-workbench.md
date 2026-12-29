@@ -1,7 +1,8 @@
 # Multi-Project Analysis Workbench
 
-> Status: design source for Roadmap Phase 3E. The Roadmap defines committed
-> delivery scope; unresolved details in this document remain provisional.
+> Historical design exploration for the multi-project Viewer.
+> [Interactive mockup (download the archived HTML to open locally)](https://github.com/reformovo/seex/blob/v0.1.0-beta.7/docs/drafts/multi-project-analysis-workbench.html) ·
+> [Shipped behavior](../comparison-semantics.md) · [Current crate boundaries](../crate-boundaries.md)
 
 ## Outcome
 
@@ -12,14 +13,10 @@ Evolve the single-source, single-metric viewer into a local analysis workbench t
 - supports multiple analysis Views in one window; and
 - renders one aligned chart track for every metric selected in the active View.
 
-Preserve the native storage boundary, evidence semantics, public Python API,
-catalog and Parquet schemas, and renderer-independent chart model.
-
 ## Proposed Product Language
 
-Existing glossary terms remain authoritative: a **Project** contains related
-Runs, a **Run** is one training execution, and a **metric key** names a metric
-series. Product code must not introduce `Experiment` as a synonym.
+A **Project** contains related Runs, a **Run** is one training execution, and a
+**metric key** names a metric series. [Glossary](../glossary.md).
 
 This draft proposes three additional terms:
 
@@ -29,8 +26,6 @@ This draft proposes three additional terms:
   panels, alignment settings, and presentation state.
 - **Metric panel**: one aligned chart track for one metric key within an
   Analysis View.
-
-These definitions are recorded without implementation details in `CONTEXT.md`.
 
 ## Experience
 
@@ -64,44 +59,9 @@ Application shell
     Bottom inspector
 ```
 
-## Zed-Aligned UI Contract
-
-The workbench follows [Zed](https://github.com/zed-industries/zed)'s visual and
-interaction language. The initial reference is Zed commit
-[`40dc154a`](https://github.com/zed-industries/zed/commit/40dc154a7cc28270d2319873b0881ef053dc22b9),
-including its `theme`, `ui`, `title_bar`, `project_panel`, and `workspace`
-boundaries. Reference updates must be explicit so a moving upstream `main`
-cannot silently change Seex's acceptance target.
-
-Zed is also the direct implementation reference, while Seex retains a local
-component boundary compatible with its pinned GPUI runtime:
-
-- directly adapt relevant Zed component structure, theme tokens, icons, and
-  interaction logic where compatible;
-- keep the adapted components viewer-owned instead of depending on whole Zed
-  application crates whose GPUI revision and dependency graph differ;
-- use semantic theme roles instead of feature-level hard-coded RGB values;
-- preserve Zed's compact density, typography hierarchy, one-pixel separators,
-  restrained elevation, subtle rounded selections, and low-noise surfaces;
-- cover inactive, hovered, active, selected, focused, disabled, pending, and
-  error states consistently across mouse and keyboard interaction; and
-- keep light and dark appearances structurally identical, changing palette
-  tokens rather than component layout.
-
-Initial viewer-owned primitives should cover the application chrome, tab bar,
-sidebar tree row, toolbar button, icon button, popover, tooltip, status badge,
-empty state, and focus ring. Zed's current default-density geometry—roughly
-32-pixel tab containers and 28-pixel tree rows—is the starting point, adjusted
-only when chart readability or accessibility provides measured evidence.
-
-All menus and rich information popovers use the same opaque surface, foreground,
-border, radius, padding rhythm, and elevation as the Add Metric popover. This
-includes View, axis, Project-action, and Project-information popovers; underlying
-rows and charts must never show through their surfaces.
-
-Visual acceptance compares the shell, tabs, Project tree, toolbar, popovers,
-typography, spacing, interaction states, and theme hierarchy side by side with
-the pinned reference at representative window sizes and display scale factors.
+The layout drew on Zed's compact spacing, typography hierarchy, and interaction
+states. Menus and information popovers share the same opaque surface and visual
+treatment. [Viewer Zed UI reference](../viewer-zed-ui-reference.md).
 
 ### Project and Run Sidebar
 
@@ -139,8 +99,6 @@ the pinned reference at representative window sizes and display scale factors.
   `circle-play` for the count rather than an unlabelled circle glyph.
 - An expanded Project with no Runs renders the indented `No runs` placeholder;
   it must not collapse into an unexplained empty gap.
-- Continue to allow at most 10 visible Runs per View, including its Baseline and
-  Pinned Runs.
 - Provide Import Source, reveal path, refresh, and remove-from-workbench
   actions. Removing a source must not delete native data.
 - Keep Projects and Runs in a vertically scrolling resource region so importing
@@ -180,7 +138,6 @@ native-storage record.
 - Within a View, a non-Archived Run occupies exactly one sidebar placement:
   Baseline, Pinned, or its Project listing. Archived overrides those placements
   across all Views. Pinned and Archived have no count limit.
-- Use `Archived`, not `Achieved`, for this viewer-only organization state.
 - Show at most five Runs initially in each Pinned group, expanded Project, and
   Archived group. Each borderless `Show more` text action reveals the next five
   in that group and disappears when none remain. Filtering searches all Runs
@@ -248,7 +205,7 @@ native-storage record.
 - Keep horizontal viewport pan and zoom confined to the chart column. Metric
   labels remain fixed while chart evidence reprojects.
 - Selecting either a Metric row or its chart track selects the same Metric
-  panel. Reordering or removing a row must not invalidate unaffected tracks.
+  panel.
 - Selected and unselected Metric plots use the same subtle accent-tinted chart
   background—the background previously used by the selected plot. Selection is
   communicated by the fixed label cell and accessibility state, not by changing
@@ -260,8 +217,6 @@ native-storage record.
   candidate. Do not repeat the action with trailing `Add` text.
 - The metric picker uses the visible Runs' metric union. A Run without a
   selected metric remains in that track's legend as unavailable evidence.
-- Only tracks in the active View and within one viewport of the visible scroll
-  region prepare GPUI geometry or request new detail data.
 
 ### Global Brush, Viewport Ruler, and Cursor
 
@@ -283,8 +238,8 @@ The brush, ruler, and chart tracks have distinct roles and one shared viewport:
   workspace. No blank overscroll is permitted at either boundary.
 - Scrolling or dragging the ruler pans the viewport. Wheel/pinch and
   `Command-+`/`Command--` zoom it around the pointer when available and the
-  midpoint otherwise. Every change updates the brush window and reprojects all
-  visible chart tracks immediately.
+  midpoint otherwise. `Command-0` restores the home range. Every change updates
+  the brush window and visible chart tracks immediately.
 - The Step/Elapsed time selector is an icon-only popover trigger at the left
   edge of the brush-row label cell. Its compact opaque menu contains `Step` and
   `Elapsed time`; the selected mode is explicit. Use an upward-arrow icon for
@@ -296,11 +251,9 @@ The brush, ruler, and chart tracks have distinct roles and one shared viewport:
 - Both vertical cursors belong to the viewport only. They align independently
   across the ruler and visible chart tracks but must never cross the global
   brush.
-- The hover cursor is always a dashed line following the pointer, whether or not
-  a locked cursor exists. Hovering a curve uses that series' nearest actual point
-  in the immutable detail snapshot and shows only that Run's value tag. It does
-  not interpolate a synthetic value; equal-distance ties choose the earlier axis
-  coordinate.
+- The dashed hover cursor follows the pointer independently of the locked
+  cursor. Hovering a curve shows a value tag for that Run's nearest displayed
+  point. Equal-distance ties choose the earlier axis coordinate.
 - Render each hover value tag as an outlined callout whose triangular point
   touches the dashed cursor. The point faces left when the callout is to the
   right of the cursor and reverses near the chart's right edge. Candidate values
@@ -319,22 +272,16 @@ The brush, ruler, and chart tracks have distinct roles and one shared viewport:
   not prefix a Step coordinate with the word `Step` and do not attach this
   capsule to the locked cursor.
 - Clicking either a curve or the ruler places or moves a separate solid locked
-  cursor at that coordinate. The solid cursor has a small downward triangle at
-  the ruler edge and never displays a value tooltip or coordinate capsule. It
-  remains anchored to its Step or elapsed coordinate during pan/zoom while
+  cursor at that coordinate and leaves the viewport in place. The solid cursor
+  has a small downward triangle at the ruler edge and never displays a value
+  tooltip or coordinate capsule. It remains anchored during pan/zoom while
   pointer hover continues to move the dashed cursor independently. `Escape`
   removes only the locked cursor. Either cursor is hidden while its coordinate
   is outside the viewport and reappears when that coordinate is visible again.
-- Pointer movement performs nearest-point lookup only against renderer-owned
-  snapshots and indexes. It must not issue storage, reduction, or geometry
-  preparation requests, and locking the cursor must not change the viewport.
 - The global brush and viewport ruler are compact sticky rows below the View
   bar. Metric tracks do not render individual brushes.
 - The home range is the union of valid overview extents for the active View's
   visible Runs and metrics. Empty panels do not collapse a valid shared range.
-- GPUI actions should expose persistent names such as `ZoomIn`, `ZoomOut`, and
-  `ResetView`. Bind both `cmd-=` and `cmd-shift-=` for keyboard layouts that
-  produce `+` through Shift, plus `cmd--` and `cmd-0`.
 
 ### Bottom Inspector
 
@@ -353,145 +300,40 @@ The brush, ruler, and chart tracks have distinct roles and one shared viewport:
   not reveal or toggle it accidentally.
 - Provide `Summary`, `Ranking`, and `Evidence` tabs. Preserve the selected
   Metric and inspector tab when the inspector is hidden or a View is inactive.
-- `Summary` uses the same whole-effective-series Metric summary as Python
-  `query_metric_summaries` and CLI `metrics list`: effective count, last step,
-  last value, minimum, and maximum per Run. It has no viewer-only mean and does
-  not derive values from viewport or reduced renderer points.
-- `Ranking` requires an explicit minimize/maximize direction. It uses existing
-  Core `rank_runs` semantics within each Project: only complete finite Objective
-  evidence is eligible, ties receive competition ranks, and stable ordering
-  uses Run creation time then Run ID. A cross-Project View shows grouped Project
-  rankings rather than inventing one global rank.
-- A View baseline adds a `Baseline` role and optional delta column to Ranking;
-  it does not make ineligible evidence eligible, change competition ranks, or
-  combine Projects. Deltas appear only within the baseline Run's Project. The
-  corresponding Run's curve is visually emphasized in every metric track where
-  that Run has drawable evidence.
+- `Summary` reports observation count, last step, last value, minimum, and
+  maximum for each Run's whole metric series.
+- The proposed `Ranking` tab requires an explicit minimize/maximize direction
+  and groups ranks by Project. Complete finite objective evidence determines
+  eligibility. Ties receive competition ranks, with Run creation time and Run
+  ID providing stable display order.
+- A View baseline adds a `Baseline` role and an optional delta column for Runs
+  in the same Project. The same eligibility and ranking rules apply with or
+  without a View baseline. The baseline curve is emphasized in each track
+  where that Run has drawable evidence.
 - `Evidence` reports the same Objective evidence used by ranking and comparison:
   Run status, last step/value, completeness, and structured reasons, plus
   Project and Data source identity. It does not present chart reduction metadata
   as Objective evidence.
-- Chart tracks remain the viewport-scoped surface corresponding to metric point
-  queries. Comparison is a separate interaction that must collect explicit
-  candidate, baseline/reference, direction, and secondary metric inputs; the
-  Evidence tab must not imply that it performed `metrics compare` or
-  `autoresearch compare`.
-- Expose persistent actions such as `ToggleProjectSidebar`,
-  `ToggleMetricSidebar`, `ToggleBottomInspector`, and `ShowMetricInspector`.
-  Project sidebar and Bottom inspector visibility are independent.
+- A separate comparison interaction takes the candidate, reference, direction,
+  and secondary metrics as explicit inputs.
+- Project sidebar and Bottom inspector visibility are independent.
 
 ## Stable Selection Identity
 
-`RunId` alone is insufficient once multiple data sources and Projects are open:
-
-```text
-RunRef = DataSourceId + ProjectId + RunId
-```
-
-`DataSourceId` is viewer-local, not a native-storage identifier. Series and
-requests use the full `RunRef`, so duplicate identifiers cannot collide in
-selections, caches, colors, hover results, or stale-result handling. Storage and
-model crates retain their existing Project and Run types.
-
-## State Boundaries
-
-```text
-Workbench
-  imported data sources and source sessions
-  ordered Analysis Views and active View identity
-  archived RunRef placements
-  Project sidebar visibility and width
-  Bottom inspector visibility and height
-
-Analysis View
-  ordered RunRefs and MetricPanels
-  optional single View baseline RunRef
-  pinned RunRef placements and visible Project RunRefs
-  axis mode, home extent, shared viewport, pointer anchor, and presentation settings
-  selected Metric panel and inspector tab
-
-Metric panel
-  overview/detail snapshots and hover state
-  detail/summary/ranking generations, pending state, and renderer cache revision
-```
-
-Render callbacks consume immutable or plain local snapshots and must not
-recursively access the same GPUI entity. Background source events return to the
-foreground before changing workbench or panel state.
-
-## Query Coordination
-
-- Keep one native read session, exclusively owned by a background worker, for
-  each imported data source.
-- Fan a panel request out by source, query that source's Runs, then merge
-  immutable evidence snapshots at the viewer boundary.
-- Preserve results and errors per source; one failure must not erase drawable
-  evidence returned by another source.
-- Tag requests with source, View, panel, request kind, and generation. Apply a
-  result only while all identities still match current state.
-- Coalesce pending work per source and panel. Newer generations replace older
-  overview or detail work that has not started.
-- Wheel/pinch and keyboard zoom update the shared viewport immediately. One
-  View-level trailing timer fans out detail work to visible tracks only after
-  100 ms without another event, including held-key repeats.
-- Running native queries may finish, but stale results cannot replace current
-  View or viewport state.
-- Inactive Views issue no viewport queries. Off-screen panels may contribute
-  their overview extent to the shared home range, but suspend geometry
-  preparation and detail refresh work.
-- Summary, Ranking, and Evidence use whole-series background Core queries, never
-  reduced chart points. Tag results with source, View, Metric panel, direction,
-  and generation so stale inspector results cannot replace current selection.
-  Pan, brush, and zoom refresh chart detail only; they do not re-query the
-  whole-series inspector.
-
-Cross-source aggregation belongs to viewer coordination. Native connections
-must not cross worker threads or weaken the storage ownership boundary.
+A Run reference (`RunRef`) combines the data source, Project, and Run
+identities. This keeps selections and chart evidence distinct when two stores
+contain the same identifiers. If a source becomes unavailable, the other
+sources remain usable.
 
 ## Persistence
 
-Import implies persistence across restarts. Viewer-owned application data may
-store source paths, View definitions, per-View visible and pinned RunRefs,
-selected Metric and inspector tab, workbench archived RunRefs, per-View
-baseline, dock visibility and dimensions, presentation state, and safe
-preferences. These remain viewer-owned state and must never be mirrored into
-native storage. The
-workbench document must not store metric points, query snapshots, credentials,
-connections, or renderer geometry.
+Imported sources and Viewer state survive a restart, including View definitions,
+visible and pinned Runs, baselines, archived placements, selected Metric and
+inspector tab, and dock layout. The saved workbench can open even when some
+sources, Projects, Runs, or metrics are unavailable. The later design specifies
+the persistence format. [Viewer configuration and workbench state](../viewer-workbench.md).
 
-Loading tolerates unavailable sources, removed Projects or Runs, and unknown
-metrics without mutating source data. The viewer owns a dependency-free,
-length-safe hexadecimal text document headed by `seex-workbench 1`, stored
-at `~/Library/Application Support/Seex/viewer.workbench` on macOS.
-Writes replace a temporary sibling atomically. Unsupported versions are
-reported and left untouched; earlier documents have no implicit migration path.
-
-## Performance Contract
-
-- Preserve existing per-series overview and detail point budgets.
-- Keep native queries and cross-source merging off the UI thread.
-- Prepare visible-panel paths only; cache by panel revision, viewport, canvas,
-  and theme.
-- Do not prepare duplicate overview paths or query per wheel/key event.
-- Bound worker concurrency so sources and panels cannot create unbounded query
-  fan-out.
-- Measure frames separately from storage latency, then validate a multi-panel View.
-
-## Delivery Slices
-
-1. Add viewer-local data-source and composite selection identities while
-   retaining the current single-panel UI.
-2. Add retained data sources and the collapsible Project/Run sidebar.
-3. Add Analysis View tabs with independent in-memory Run selections.
-4. Split chart state into Metric panels and render aligned Metric/sidebar tracks.
-5. Add the exact Summary/Ranking/Evidence Bottom inspector and dock controls.
-6. Add visible-track scheduling, cross-source merging, and performance gates.
-7. Add versioned persistence and unavailable-source recovery.
-
-Each slice uses persistent product names. Roadmap phase identifiers must not
-enter source paths, modules, functions, tests, environment variables, or comments.
-
-## Acceptance Scenarios
+## Example Scenarios
 
 - Import two stores containing duplicate Project or Run identifiers;
   selections, colors, queries, and hover results remain distinct.
@@ -509,18 +351,16 @@ enter source paths, modules, functions, tests, environment variables, or comment
   leaves Projects, Pinned, and Baseline in both Views and disappears from every
   chart. Restoring it returns it to both Project listings with each View's prior
   eye state.
-- Change the View baseline; its curves become emphasized and Ranking marks the
-  valid baseline and candidate deltas without changing Core ranks or eligibility.
+- Change the View baseline. Its curves become emphasized and the proposed
+  Ranking tab marks the baseline and eligible candidate deltas.
 - Clear the baseline, unpin a Run, and restore an Archived Run; each returns to
   its Project's paginated listing while existing View selections remain intact.
-- Switch between Views with different visible Runs; each restores its own brush,
-  snapshots, and pending generations.
+- Switch between Views with different visible Runs. Each restores its own
+  brush and Run selection.
 - Open Add Metric; only unselected metrics appear as compact single-line
   candidates, and choosing one removes it from the popover immediately.
 - Switch the axis popover between Step and Elapsed time; the ruler, cursor
   label, and chart projection change together without showing both axes.
-- Rapidly zoom with wheel, `Command-+`, or `Command--`; the shared viewport and
-  visible tracks respond immediately while queries stay debounced and coalesced.
 - Pan the ruler to both limits; the home-range start aligns with the metric-label
   boundary and the home-range end aligns with the Analysis workspace right edge,
   with no overscroll.
@@ -529,11 +369,10 @@ enter source paths, modules, functions, tests, environment variables, or comment
   changing viewport. Lock a solid cursor, then hover elsewhere: the solid line
   and its top triangle remain fixed while the dashed line, coordinate capsule,
   and hover-only value tags move together. Neither cursor enters the brush.
-- Scroll many tracks; Metric rows remain aligned while off-screen tracks stop
-  preparing geometry and do not initiate viewport refreshes.
-- Select a chart without dragging; the Bottom inspector opens with the same
-  whole-series Metric summary and Objective evidence as the public read
-  surfaces. Pan the same chart; the inspector neither toggles nor re-queries.
+- Scroll through many tracks. Metric labels remain aligned with their charts.
+- Select a chart without dragging. The Bottom inspector opens with the
+  whole-series Metric summary and evidence. Panning leaves the inspector open
+  with the same summary.
 - Narrow the window until inspector columns no longer fit; headings and values
   remain single-line and the inspector scrolls horizontally instead of wrapping.
 - Hide Project sidebar and Bottom inspector independently; the Analysis
@@ -542,8 +381,4 @@ enter source paths, modules, functions, tests, environment variables, or comment
   the explicitly selected objective direction.
 - Remove or move one source; other sources remain usable and saved selections
   reconcile without modifying native data.
-- Restart; imported sources and View definitions return while query snapshots
-  rebuild from native storage.
-
-Future incompatible workbench versions are rejected rather than migrated by
-ordinary application startup.
+- Restart. Imported sources and View definitions are restored.

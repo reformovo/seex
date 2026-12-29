@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui::{Context, EventEmitter, Task};
 
-use crate::data::registry::SourceRegistry;
+use crate::data::registry::{SourceRegistry, SourceStatus};
 use crate::data::worker::{Generation, ReadEvent, ReadEventReceiver, ReadKind, ReadRequest};
 use crate::domain::{DataSourceId, MAX_SELECTED_RUNS, RunRef};
 use crate::workbench::AnalysisViews;
@@ -44,18 +44,36 @@ impl SessionSnapshot {
     }
 
     pub(crate) fn contains_catalog_run(&self, run_ref: &RunRef) -> bool {
-        self.sources.iter().any(|source| {
-            source.source_id == run_ref.source_id
-                && source
-                    .catalog
-                    .runs
-                    .iter()
-                    .any(|run| run.project_id == run_ref.project_id && run.run_id == run_ref.run_id)
-        })
+        self.sources
+            .iter()
+            .any(|source| source.contains_run(run_ref))
+    }
+
+    fn visible_catalog_runs(&self) -> impl Iterator<Item = &RunRef> {
+        self.views
+            .active_visible_runs()
+            .filter(|run| self.contains_catalog_run(run))
     }
 
     pub(crate) fn active_catalog_run_count(&self) -> usize {
-        self.catalog_visible_run_count(self.views.active())
+        self.visible_catalog_runs().count()
+    }
+
+    // Keep extra references in restored documents, not in the live comparison.
+    pub(crate) fn chart_runs(&self) -> impl Iterator<Item = &RunRef> {
+        self.visible_catalog_runs().take(MAX_SELECTED_RUNS)
+    }
+
+    pub(crate) fn requestable_runs(&self) -> Vec<RunRef> {
+        self.chart_runs()
+            .filter(|run| {
+                !self.sources.iter().any(|source| {
+                    source.source_id == run.source_id
+                        && matches!(source.status, SourceStatus::Failed(_))
+                })
+            })
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn unavailable_references(
@@ -99,44 +117,17 @@ impl SessionSnapshot {
     pub(crate) fn has_capacity_for_runs(&self, runs: &[RunRef]) -> bool {
         let active_view_id = &self.views.active().view_id;
         let archived = self.views.archived_runs();
-        let candidates = runs
-            .iter()
-            .filter(|run| self.contains_catalog_run(run))
-            .fold(Vec::new(), |mut unique, run| {
-                if !unique.contains(run) {
-                    unique.push((*run).clone());
-                }
-                unique
-            });
+        let candidates = runs.iter().filter(|run| self.contains_catalog_run(run));
         self.views.views().iter().all(|view| {
-            let mut visible = view
+            let visible = view
                 .runs
                 .iter()
-                .filter(|run| self.contains_catalog_run(run) && !archived.contains(run))
-                .cloned()
-                .collect::<Vec<_>>();
-            for run in &candidates {
-                let becomes_visible = &view.view_id == active_view_id || view.runs.contains(run);
-                if becomes_visible && !visible.contains(run) {
-                    visible.push(run.clone());
-                }
-            }
-            visible.len() <= MAX_SELECTED_RUNS
+                .filter(|run| self.contains_catalog_run(run) && !archived.contains(run));
+            let additions = candidates
+                .clone()
+                .filter(|run| &view.view_id == active_view_id || view.runs.contains(run));
+            visible.chain(additions).collect::<HashSet<_>>().len() <= MAX_SELECTED_RUNS
         })
-    }
-
-    fn catalog_visible_run_count(&self, view: &crate::workbench::AnalysisView) -> usize {
-        let archived = self.views.archived_runs();
-        view.runs
-            .iter()
-            .filter(|run| self.contains_catalog_run(run) && !archived.contains(run))
-            .fold(Vec::new(), |mut unique, run| {
-                if !unique.contains(run) {
-                    unique.push((*run).clone());
-                }
-                unique
-            })
-            .len()
     }
 }
 
@@ -159,16 +150,10 @@ pub(crate) struct WorkbenchSession {
     semantic_snapshot: Arc<SemanticWorkbenchSnapshot>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct SessionReadEffect {
-    pub kind: ReadKind,
-    pub accepted: bool,
-    pub succeeded: bool,
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum WorkbenchSessionEvent {
-    ReadApplied(SessionReadEffect),
+    CurvesChanged,
+    CatalogLoaded,
     AutosaveFinished { revision: u64, succeeded: bool },
 }
 
@@ -282,7 +267,9 @@ impl WorkbenchSession {
                     .update(cx, |session, cx| {
                         let effect = session.apply_read_event(event);
                         session.publish_snapshot();
-                        cx.emit(WorkbenchSessionEvent::ReadApplied(effect));
+                        if let Some(effect) = effect {
+                            cx.emit(effect);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -294,40 +281,19 @@ impl WorkbenchSession {
         self.event_tasks.insert(source_id, task);
     }
 
-    fn apply_read_event(&mut self, event: ReadEvent) -> SessionReadEffect {
+    fn apply_read_event(&mut self, event: ReadEvent) -> Option<WorkbenchSessionEvent> {
         let kind = event.kind;
-        let succeeded = event.result.is_ok();
-        self.sources.apply_event(&event);
-        if !matches!(
-            kind,
-            ReadKind::Overview | ReadKind::Detail | ReadKind::Inspector
-        ) {
-            return SessionReadEffect {
-                kind,
-                accepted: succeeded,
-                succeeded,
-            };
+        if kind == ReadKind::Catalog {
+            return (self.sources.apply_event(&event) && event.result.is_ok())
+                .then_some(WorkbenchSessionEvent::CatalogLoaded);
         }
         let PanelReadOutcome::Completed(completed) = self.panel_reads.apply(event) else {
-            return SessionReadEffect {
-                kind,
-                accepted: false,
-                succeeded,
-            };
+            return None;
         };
         if completed.tag.view_id != self.views.active().view_id {
-            return SessionReadEffect {
-                kind,
-                accepted: false,
-                succeeded,
-            };
+            return None;
         }
         let completed = *completed;
-        let panel_id = completed.tag.panel_id.clone();
-        let metric_key = self
-            .views
-            .active_panel(&panel_id)
-            .map(|panel| panel.metric_key.clone());
         if !completed.source_errors.is_empty() {
             self.transient_error = Some(
                 completed
@@ -338,58 +304,18 @@ impl WorkbenchSession {
                     .join("; "),
             );
         }
-        let accepted = if kind == ReadKind::Inspector {
+        if kind == ReadKind::Inspector {
             self.views.complete_active_inspector_read(
-                &panel_id,
+                &completed.tag.panel_id,
                 completed.tag.generation,
                 completed.inspector,
                 completed.source_errors,
-            )
+            );
+            None
         } else {
-            self.views.complete_active_panel_read(kind, completed)
-        };
-        if accepted
-            && kind == ReadKind::Overview
-            && self.views.active().selected_panel_id.as_ref() == Some(&panel_id)
-        {
-            let required_runs = self
-                .views
-                .active()
-                .runs
-                .iter()
-                .filter(|run| {
-                    self.sources.source(&run.source_id).is_some_and(|source| {
-                        source.catalog.runs.iter().any(|candidate| {
-                            candidate.project_id == run.project_id && candidate.run_id == run.run_id
-                        })
-                    })
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let extent = self
-                .views
-                .active_panel(&panel_id)
-                .and_then(|panel| panel.overview.as_ref())
-                .and_then(|snapshot| snapshot.real_range);
-            let resolved = self.views.active_panel(&panel_id).is_some_and(|panel| {
-                let budget = panel.requested_overview_budget.unwrap_or_default();
-                !required_runs.is_empty()
-                    && required_runs
-                        .iter()
-                        .all(|run| panel.overview_run_resolved(run, budget))
-            });
-            let provisional = self.views.active().navigation.brush().is_none();
-            if (provisional || resolved)
-                && let Some(metric_key) = metric_key
-                && let Some(home) = self.views.record_active_metric_extent(metric_key, extent)
-            {
-                self.views.active_mut().navigation.set_timeline_home(home);
-            }
-        }
-        SessionReadEffect {
-            kind,
-            accepted,
-            succeeded,
+            self.views
+                .complete_active_panel_read(kind, completed)
+                .then_some(WorkbenchSessionEvent::CurvesChanged)
         }
     }
 }

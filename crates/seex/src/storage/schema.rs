@@ -1,177 +1,85 @@
+//! Check the Parquet contract against files produced by the public writer.
 use std::collections::HashMap;
+use std::path::Path;
 
-use crate::storage::StorageError;
-
-const REQUIRED_COLUMNS: [(&str, LogicalType); 7] = [
-    ("run_id", LogicalType::String),
-    ("metric_key", LogicalType::String),
-    ("metric_key_encoded", LogicalType::String),
-    ("step", LogicalType::Int64),
-    ("timestamp", LogicalType::Timestamp),
-    ("value_f64", LogicalType::Float64),
-    ("ingested_at", LogicalType::Timestamp),
+const REQUIRED: [(&str, &str); 7] = [
+    ("run_id", "VARCHAR"),
+    ("metric_key", "VARCHAR"),
+    ("metric_key_encoded", "VARCHAR"),
+    ("step", "BIGINT"),
+    ("timestamp", "TIMESTAMP"),
+    ("value_f64", "DOUBLE"),
+    ("ingested_at", "TIMESTAMP"),
 ];
 
-#[derive(Clone, Copy)]
-enum LogicalType {
-    String,
-    Int64,
-    Timestamp,
-    Float64,
+type Columns = HashMap<String, (String, bool)>;
+
+fn describe(connection: &duckdb::Connection, path: &Path) -> duckdb::Result<Columns> {
+    let mut statement =
+        connection.prepare("DESCRIBE SELECT * FROM read_parquet(?, hive_partitioning = true)")?;
+    statement
+        .query_map([path.to_string_lossy().as_ref()], |row| {
+            let nullable: String = row.get(2)?;
+            Ok((row.get(0)?, (row.get(1)?, nullable == "YES")))
+        })?
+        .collect()
 }
 
-impl LogicalType {
-    const fn name(self) -> &'static str {
-        match self {
-            Self::String => "string",
-            Self::Int64 => "int64",
-            Self::Timestamp => "timestamp",
-            Self::Float64 => "float64",
+fn check_columns(mut columns: Columns) -> Result<(), String> {
+    for (name, expected) in REQUIRED {
+        let (actual, _) = columns
+            .remove(name)
+            .ok_or_else(|| format!("missing column {name}"))?;
+        if actual != expected && !(expected == "TIMESTAMP" && actual.starts_with("TIMESTAMP")) {
+            return Err(format!(
+                "column {name}: expected {expected}, found {actual}"
+            ));
         }
     }
-
-    fn accepts(self, actual: &str) -> bool {
-        let actual = actual.trim().to_ascii_uppercase();
-        match self {
-            Self::String => actual == "VARCHAR",
-            Self::Int64 => actual == "BIGINT",
-            Self::Timestamp => actual.starts_with("TIMESTAMP"),
-            Self::Float64 => actual == "DOUBLE",
+    for (name, (_, nullable)) in columns {
+        if !nullable {
+            return Err(format!("additional column {name} must be nullable"));
         }
     }
+    Ok(())
 }
 
-/// One column reported by DuckDB for a Parquet relation.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ColumnSchema {
-    pub name: String,
-    pub data_type: String,
-    pub nullable: bool,
-}
+#[test]
+fn finished_run_writes_compatible_parquet() -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempfile::tempdir()?;
+    let client = crate::Client::builder(root.path()).open()?;
+    let run = client.start_run(crate::RunOptions::new("training").id("baseline"))?;
+    run.log([("train/loss", 0.25)])?;
+    run.finish()?;
+    client.shutdown()?;
 
-impl ColumnSchema {
-    pub fn new(name: impl Into<String>, data_type: impl Into<String>, nullable: bool) -> Self {
-        Self {
-            name: name.into(),
-            data_type: data_type.into(),
-            nullable,
-        }
-    }
-}
+    let connection = duckdb::Connection::open_in_memory()?;
+    let files = root
+        .path()
+        .join(".seex/data/main/metric_points/**/*.parquet");
+    let mut columns = describe(&connection, &files)?;
+    check_columns(columns.clone())?;
+    columns.insert("worker_name".into(), ("VARCHAR".into(), true));
+    check_columns(columns.clone())?;
+    columns.insert("worker_name".into(), ("VARCHAR".into(), false));
+    assert!(
+        check_columns(columns.clone())
+            .unwrap_err()
+            .contains("worker_name")
+    );
+    columns.remove("worker_name");
+    columns.insert("step".into(), ("INTEGER".into(), false));
+    assert!(check_columns(columns).unwrap_err().contains("step"));
 
-/// Compatible schema details, including ignored additive columns.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SchemaReport {
-    pub columns: Vec<ColumnSchema>,
-    pub additive_columns: Vec<String>,
-}
-
-/// Validates the public `metric_points` Parquet compatibility boundary.
-///
-/// Column order is irrelevant. Unknown nullable columns are compatible, while
-/// missing, renamed, retyped, or required additive columns are rejected.
-///
-/// # Errors
-///
-/// Returns [`StorageError`] when the schema violates the contract.
-pub fn validate_metric_point_schema(
-    columns: Vec<ColumnSchema>,
-) -> Result<SchemaReport, StorageError> {
-    let mut by_name = HashMap::with_capacity(columns.len());
-    for column in &columns {
-        if by_name.insert(column.name.as_str(), column).is_some() {
-            return Err(StorageError::DuplicateColumn {
-                name: column.name.clone(),
-            });
-        }
-    }
-
-    for (name, expected) in REQUIRED_COLUMNS {
-        let column = by_name
-            .get(name)
-            .ok_or(StorageError::MissingColumn { name })?;
-        if !expected.accepts(&column.data_type) {
-            return Err(StorageError::IncompatibleColumnType {
-                name,
-                expected: expected.name(),
-                actual: column.data_type.clone(),
-            });
-        }
-    }
-
-    let mut additive_columns = Vec::new();
-    for column in &columns {
-        if REQUIRED_COLUMNS
-            .iter()
-            .any(|(name, _)| *name == column.name)
-        {
-            continue;
-        }
-        if !column.nullable {
-            return Err(StorageError::IncompatibleAdditiveColumn {
-                name: column.name.clone(),
-            });
-        }
-        additive_columns.push(column.name.clone());
-    }
-    additive_columns.sort();
-    Ok(SchemaReport {
-        columns,
-        additive_columns,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn contract_columns() -> Vec<ColumnSchema> {
-        vec![
-            ColumnSchema::new("run_id", "VARCHAR", false),
-            ColumnSchema::new("metric_key", "VARCHAR", false),
-            ColumnSchema::new("metric_key_encoded", "VARCHAR", false),
-            ColumnSchema::new("step", "BIGINT", false),
-            ColumnSchema::new("timestamp", "TIMESTAMP WITH TIME ZONE", false),
-            ColumnSchema::new("value_f64", "DOUBLE", false),
-            ColumnSchema::new("ingested_at", "TIMESTAMP", false),
-        ]
-    }
-
-    #[test]
-    fn accepts_additive_nullable_columns() {
-        let mut columns = contract_columns();
-        columns.push(ColumnSchema::new("worker_name", "VARCHAR", true));
-
-        let report = validate_metric_point_schema(columns).expect("schema should be compatible");
-
-        assert_eq!(report.additive_columns, vec!["worker_name"]);
-    }
-
-    #[test]
-    fn rejects_missing_or_retyped_contract_columns() {
-        let mut missing = contract_columns();
-        missing.retain(|column| column.name != "step");
-        let mut retyped = contract_columns();
-        retyped[3].data_type = "INTEGER".to_owned();
-
-        assert!(matches!(
-            validate_metric_point_schema(missing),
-            Err(StorageError::MissingColumn { name: "step" })
-        ));
-        assert!(matches!(
-            validate_metric_point_schema(retyped),
-            Err(StorageError::IncompatibleColumnType { name: "step", .. })
-        ));
-    }
-
-    #[test]
-    fn rejects_required_additive_columns() {
-        let mut columns = contract_columns();
-        columns.push(ColumnSchema::new("worker_name", "VARCHAR", false));
-
-        assert!(matches!(
-            validate_metric_point_schema(columns),
-            Err(StorageError::IncompatibleAdditiveColumn { .. })
-        ));
-    }
+    let missing = root.path().join("missing-step.parquet");
+    let path = super::sql::string_literal(missing.to_string_lossy().as_ref());
+    connection.execute(
+        &format!("COPY (SELECT * EXCLUDE(step) FROM read_parquet(?)) TO {path} (FORMAT PARQUET)"),
+        [files.to_string_lossy().as_ref()],
+    )?;
+    assert_eq!(
+        check_columns(describe(&connection, &missing)?).unwrap_err(),
+        "missing column step"
+    );
+    Ok(())
 }
