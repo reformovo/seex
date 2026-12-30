@@ -1,8 +1,22 @@
 # Seex
 
-Seex records local training runs and compares their curves in the desktop Viewer.
+Seex records local training runs. The desktop Viewer compares curves today;
+the [next workflow](docs/ROADMAP.md) lets an Agent design tools for a question.
 Start with the workflow that needs to change. Reproduce performance issues on
 that workflow before adding complexity for scale.
+
+## Design before implementation
+
+For new product behavior, write or update a [Spec](docs/specs/) first: the
+user's question, observable outcomes, failure cases and what is out of scope.
+Use an [ADR](docs/adr/) for a lasting architectural choice, including the
+alternatives and trade-offs. Reuse an existing decision when it still fits.
+Link related Specs and ADRs. Mark new proposals as drafts until agreed with
+the user. Before implementation, resolve the decisions the change depends on.
+Acceptance of a design is not delivery: test the agreed scenarios and report
+which passed. If a decision changes, link its replacement rather than rewriting
+history. Fixes within an existing contract need a regression test, not a new
+document.
 
 ## Working with agents
 
@@ -34,7 +48,7 @@ with `hc kill ID` then `hc rm ID`. Herdr is not needed to build or test Seex.
   in sync with Python-facing changes.
 - `crates/seex-app` owns the macOS GPUI Viewer. `crates/seex-plot` owns geometry.
 - [Storage](docs/native-storage-boundary.md) and [crate boundaries](docs/crate-boundaries.md)
-  describe the current design. The [roadmap](docs/ROADMAP.md) covers product priorities.
+  describe the current design.
 
 ## Data contracts
 
