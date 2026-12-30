@@ -21,7 +21,8 @@ name=$1
 model=$3
 task="You are a Seex worker in $root. Only edit files explicitly assigned below.
 Do not delegate, stage, commit, push or change branches. Leave other edits and local data alone.
-When done or blocked, report findings, changed files and checks with: hc send $HC_TERMINAL_ID 'report'
+When done or blocked, use hc send $HC_TERMINAL_ID with one quoted message containing your findings, files changed and checks run.
+If sending is not permitted or fails, put that summary in your final reply instead. Do not request more access.
 
 $4"
 case "$2:${model##*/}" in
