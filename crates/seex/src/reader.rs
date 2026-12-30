@@ -10,7 +10,7 @@ use crate::model::metric::{MetricAggregate, MetricKey, MetricPoint, Step};
 use crate::model::run::{Run, RunId, RunStatus};
 use crate::model::types::{Project, ProjectId};
 use crate::storage::bootstrap::{NativeStorageConfig, open_existing_native_connection_with_config};
-use crate::storage::config::resolve_storage_config;
+use crate::storage::config::{resolve_source_config, resolve_storage_config};
 use crate::storage::{ProjectConnection, ProjectMetricReader, StorageError};
 
 /// Builder for opening one existing native store read-only.
@@ -144,8 +144,9 @@ impl ReaderBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] for invalid effective configuration or
-    /// [`Error::Storage`] when the existing native store cannot be opened.
+    /// Returns [`Error::Configuration`] for invalid settings, [`Error::CatalogNotFound`]
+    /// for a missing catalog, [`Error::StorageFormatMismatch`] for a different native
+    /// format version, or [`Error::Storage`] for other open failures.
     pub fn open(self) -> SdkResult<Reader> {
         let config = resolve_storage_config(
             &self.root_path,
@@ -154,12 +155,7 @@ impl ReaderBuilder {
             self.data_path,
         )
         .map_err(|_| Error::Configuration)?;
-        let connection = open_existing_native_connection_with_config(config.clone())
-            .map_err(public_storage_error)?;
-        Ok(Reader {
-            connection: ProjectConnection::new(connection),
-            retry_config: config,
-        })
+        Reader::open_config(config)
     }
 
     /// All native stores are local. Retained for existing desktop clients.
@@ -176,6 +172,22 @@ pub struct Reader {
 }
 
 impl Reader {
+    /// Open an explicit CLI source. Only inherit user paths through a project config.
+    #[doc(hidden)]
+    pub fn open_source(root: impl AsRef<Path>) -> SdkResult<Self> {
+        let config = resolve_source_config(root.as_ref()).map_err(|_| Error::Configuration)?;
+        Self::open_config(config)
+    }
+
+    fn open_config(config: NativeStorageConfig) -> SdkResult<Self> {
+        let connection = open_existing_native_connection_with_config(config.clone())
+            .map_err(public_storage_error)?;
+        Ok(Self {
+            connection: ProjectConnection::new(connection),
+            retry_config: config,
+        })
+    }
+
     /// Arm a one-shot probe for exactly one Run/key in serialized integration tests.
     #[cfg(feature = "test-query-probe")]
     #[doc(hidden)]
@@ -380,6 +392,38 @@ impl Reader {
         }
     }
 
+    /// All persisted observations for selected metrics of one Project-scoped Run.
+    /// Ordered by Step only. Equal Steps and non-finite values are retained.
+    /// Unlike `query_metric`, this materializes the entire requested Step range.
+    ///
+    /// # Errors
+    /// Returns `Error::RunNotFound` outside the requested Project, `Error::UnsupportedQuery`
+    /// for empty keys or an invalid range, or a storage error on read failure.
+    pub fn observations(
+        &self,
+        project: &ProjectId,
+        run_id: &RunId,
+        keys: &[MetricKey],
+        range: &MetricRange,
+    ) -> SdkResult<(Run, Vec<MetricPoint>)> {
+        if keys.is_empty() || keys.iter().any(|key| key.as_str().is_empty()) || range.is_empty() {
+            return Err(Error::UnsupportedQuery);
+        }
+        let (start, end) = range.step_bounds()?;
+        self.with_fresh_query_reader(|reader| {
+            let run = reader
+                .run(project, run_id)?
+                .ok_or_else(|| Error::RunNotFound {
+                    run_id: run_id.as_str().to_owned(),
+                })?;
+            let points = ProjectMetricReader::new(&reader.connection)
+                .observations(run_id, keys, start, end)
+                .map_err(public_storage_error)?;
+            Ok(Some((run, points)))
+        })?
+        .ok_or(Error::Storage)
+    }
+
     /// Queries one axis with a strict caller-selected point bound.
     pub fn query_metric(
         &self,
@@ -582,12 +626,7 @@ impl Reader {
     }
 
     fn fresh_query_reader(&self) -> SdkResult<Self> {
-        let connection = open_existing_native_connection_with_config(self.retry_config.clone())
-            .map_err(public_storage_error)?;
-        Ok(Self {
-            connection: ProjectConnection::new(connection),
-            retry_config: self.retry_config.clone(),
-        })
+        Self::open_config(self.retry_config.clone())
     }
 
     fn query_metric_once(
@@ -605,13 +644,7 @@ impl Reader {
             .get_run(run_id)
             .map_err(|_| Error::Storage)?;
         trace("metadata_finish");
-        let (start, end) = match query.range() {
-            MetricRange::All(MetricAxis::Step) => (None, None),
-            MetricRange::Steps { start, end } => (Some(*start), Some(*end)),
-            MetricRange::StepsFrom { start } => (Some(*start), None),
-            MetricRange::StepsUntil { end } => (None, Some(*end)),
-            _ => return Err(Error::UnsupportedQuery),
-        };
+        let (start, end) = query.range().step_bounds()?;
         trace("storage_start");
         let result = ProjectMetricReader::new(&self.connection)
             .query_metric(run_id, metric_key, start, end, query.max_points())
@@ -642,6 +675,9 @@ impl Reader {
 fn public_storage_error(error: StorageError) -> Error {
     match error {
         StorageError::CatalogNotFound { name } => Error::CatalogNotFound { name },
+        StorageError::StorageFormatMismatch { expected, found } => {
+            Error::StorageFormatMismatch { expected, found }
+        }
         StorageError::RunNotFound { run_id } => Error::RunNotFound { run_id },
         _ => Error::Storage,
     }
@@ -761,6 +797,16 @@ pub enum MetricRange {
 }
 
 impl MetricRange {
+    fn step_bounds(&self) -> SdkResult<(Option<Step>, Option<Step>)> {
+        match self {
+            Self::All(MetricAxis::Step) => Ok((None, None)),
+            Self::Steps { start, end } => Ok((Some(*start), Some(*end))),
+            Self::StepsFrom { start } => Ok((Some(*start), None)),
+            Self::StepsUntil { end } => Ok((None, Some(*end))),
+            _ => Err(Error::UnsupportedQuery),
+        }
+    }
+
     pub const fn axis(&self) -> MetricAxis {
         match self {
             Self::All(axis) => *axis,
@@ -1043,10 +1089,18 @@ mod tests {
             [],
         )?;
         drop(writer);
-        assert!(matches!(
+        for result in [
             Reader::builder(root.path()).open_local(),
-            Err(Error::Storage)
-        ));
+            Reader::open_source(root.path()),
+        ] {
+            assert!(matches!(
+                result,
+                Err(Error::StorageFormatMismatch {
+                    expected: 5,
+                    found: 4
+                })
+            ));
+        }
         drop(first);
         Ok(())
     }
@@ -1582,6 +1636,31 @@ mod tests {
         assert_eq!(reader.project(&project_id)?, projects.first().cloned());
         assert_eq!(runs[0].run_id.as_str(), "run-1");
         assert_eq!(metrics[0].metric_key.as_str(), "loss");
+        let keys = [MetricKey::from_string("loss")];
+        let range = MetricRange::StepsUntil { end: Step::new(0) };
+        let (owner, raw) = reader.observations(&project_id, &run.run_id, &keys, &range)?;
+        assert_eq!(owner, runs[0]);
+        assert_eq!(raw.len(), 2);
+        assert_eq!(raw[0].step.value(), -2);
+        assert_eq!(raw[0].timestamp.timestamp_millis(), started_at - 100);
+        assert_eq!(raw[0].ingested_at.timestamp_millis(), started_at - 2);
+        assert_eq!(raw[1].step.value(), -1);
+        assert!(raw[1].value_f64.is_nan());
+        for invalid in [&[][..], &[MetricKey::from_string("")]] {
+            assert!(matches!(
+                reader.observations(&project_id, &run.run_id, invalid, &range),
+                Err(Error::UnsupportedQuery)
+            ));
+        }
+        assert!(matches!(
+            reader.observations(
+                &project_id,
+                &run.run_id,
+                &keys,
+                &MetricRange::All(MetricAxis::Timestamp)
+            ),
+            Err(Error::UnsupportedQuery)
+        ));
         assert_eq!(series.source_count(), 3);
         assert_eq!(series.samples().len(), 2);
         assert!(series.samples().iter().all(|sample| {

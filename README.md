@@ -31,6 +31,9 @@ compatibility and performance limits.
 
 ## Quickstart
 
+This example assumes the default storage paths. If you have user-wide storage
+overrides, set the paths explicitly in `runs/.seex/config.toml` before writing.
+
 ```python
 import seex
 
@@ -46,6 +49,69 @@ Exiting the context drains the writer and finalizes the Run. Use another ID
 Omitting `step` advances the Run's Step cursor. An explicit `step=7` does **not**
 advance it by default. Use `step=7, commit=True` to make the next implicit Step 8.
 Here `commit` controls the cursor, not persistence. Repeated Steps add observations.
+
+## Read training summaries as JSON
+
+**Unreleased** (not in `0.1.0b7`). From a source checkout, an agent or script can
+inspect the quickstart store without a Viewer, model, or server:
+
+```sh
+uv run seex read runs                       # discover project IDs and names
+uv run seex read runs training              # every Run and its observed metrics
+uv run seex read runs training train/loss   # one or more exact metric keys
+```
+
+The last command prints one JSON object on stdout:
+
+```json
+{"project":"training","runs":[{"id":"baseline","name":"baseline","status":"finished","metrics":{"train/loss":{"count":2,"endStep":"1","min":0.125,"max":0.25}}}]}
+```
+
+- Runs are newest first, including `running` and `failed` Runs. Filters select
+  metrics, not Runs. Missing keys are absent, never filled with zero.
+- `count` includes repeated Steps. `endStep` is the maximum Step as a decimal
+  string to preserve 64-bit precision. `min` and `max` are whole-series extrema,
+  not chart samples or values at `endStep`. Non-finite extrema become `null`;
+  [terminal summaries](docs/catalog-application-tables.md#summaries) may already
+  represent them as `0.0`, indistinguishable from a genuine zero.
+- Each invocation reads committed data, not a single atomic snapshot across
+  Runs. It never creates a store. A missing catalog or unknown project returns
+  a nonzero exit code with a diagnostic on stderr and no JSON on stdout.
+
+For both `read` and `points`, pass the parent of `.seex/`. Without a project
+`.seex/config.toml`, the CLI pins the catalog and data to that directory's
+defaults. With one, it follows the
+[SDK configuration layers](docs/native-storage-boundary.md#opening-a-store).
+Paths passed only to a writer's `Settings` are not discoverable from the root.
+
+## Read raw observations as JSON
+
+**Unreleased** (not in `0.1.0b7`). To see *when* values changed, use the
+project ID, Run ID and exact keys from `seex read`:
+
+```sh
+uv run seex points runs training baseline train/loss samples
+uv run seex points --start-step 1 --end-step 2 -- runs training baseline train/loss samples
+```
+
+The second command returns only Step 1 (example timestamps):
+
+```json
+{"project":"training","run":{"id":"baseline","name":"baseline","status":"finished"},"series":{"samples":[],"train/loss":[{"step":"1","timestampMs":1735689600000,"ingestedAtMs":1735689600002,"value":0.125}]}}
+```
+
+- Both bounds are optional signed 64-bit integers. Start is inclusive (default
+  `-2^63`); end is exclusive and must be greater than start. Omit the end to
+  include the largest possible Step. Put `--` before the root if an ID or key
+  starts with `-`.
+- Each requested key gets an array of all committed observations in range,
+  sorted by Step without sampling. Repeated Steps have no defined tie order.
+  Compare by `step` (a decimal string), not by array position. Timestamps are
+  Unix milliseconds. Non-finite values have `"value":null` and a `nonFinite`
+  tag of `NaN`, `Infinity` or `-Infinity`.
+- An empty array means no observations in range, not necessarily a missing key.
+  A nonexistent Run or a Run in another project is an error, not empty data.
+  The result is built in memory; narrow the Step range for long series.
 
 ## Open the Viewer
 

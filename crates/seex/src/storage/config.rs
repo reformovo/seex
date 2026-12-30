@@ -19,6 +19,21 @@ struct ConfigLayers {
 }
 
 impl ConfigLayers {
+    fn resolve(
+        &self,
+        root: &Path,
+        backend: Option<&str>,
+        catalog: Option<PathBuf>,
+        data: Option<PathBuf>,
+    ) -> Result<NativeStorageConfig, InitConfigError> {
+        self.validate_backend(backend)?;
+        Ok(NativeStorageConfig::new(
+            root,
+            self.path("catalog_path", catalog)?,
+            self.path("data_path", data)?,
+        ))
+    }
+
     fn setting(&self, key: &str) -> Result<Option<(&str, &Path)>, InitConfigError> {
         for document in [self.project.as_ref(), self.global.as_ref()]
             .into_iter()
@@ -108,25 +123,47 @@ pub fn resolve_storage_config(
 ) -> Result<NativeStorageConfig, InitConfigError> {
     require_local_path("root_path", root_path)?;
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let layers = load_config_layers_from(root_path, home.as_deref())?;
-    layers.validate_backend(catalog_backend)?;
-    Ok(NativeStorageConfig::new(
+    load_config_layers_from(root_path, home.as_deref())?.resolve(
         root_path,
-        layers.path("catalog_path", catalog_path)?,
-        layers.path("data_path", data_path)?,
-    ))
+        catalog_backend,
+        catalog_path,
+        data_path,
+    )
+}
+
+/// A named source without a project config must not fall back to another store.
+pub(crate) fn resolve_source_config(root: &Path) -> Result<NativeStorageConfig, InitConfigError> {
+    require_local_path("root_path", root)?;
+    let Some(project) = load_project_config(root)? else {
+        return Ok(NativeStorageConfig::new(root, None, None));
+    };
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    ConfigLayers {
+        project: Some(project),
+        global: load_global_config(home.as_deref())?,
+    }
+    .resolve(root, None, None, None)
 }
 
 fn load_config_layers_from(
     root_path: &Path,
     home_path: Option<&Path>,
 ) -> Result<ConfigLayers, InitConfigError> {
-    let global = home_path
+    Ok(ConfigLayers {
+        global: load_global_config(home_path)?,
+        project: load_project_config(root_path)?,
+    })
+}
+
+fn load_global_config(home_path: Option<&Path>) -> Result<Option<ConfigDocument>, InitConfigError> {
+    home_path
         .map(|home| load_config_document("global", &home.join(".seex/config.toml"), home))
-        .transpose()?
-        .flatten();
-    let project = load_config_document("project", &root_path.join(".seex/config.toml"), root_path)?;
-    Ok(ConfigLayers { global, project })
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn load_project_config(root: &Path) -> Result<Option<ConfigDocument>, InitConfigError> {
+    load_config_document("project", &root.join(".seex/config.toml"), root)
 }
 
 fn load_config_document(
@@ -293,6 +330,7 @@ mod tests {
             "https://example.com/data",
         ] {
             assert!(require_local_path("root_path", Path::new(path)).is_err());
+            assert!(resolve_source_config(Path::new(path)).is_err());
         }
     }
 

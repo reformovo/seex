@@ -25,6 +25,11 @@ URIs are rejected for the store root, catalog and data. The SDK does not manage
 [Viewer workbenches](viewer-workbench.md) or object storage.
 The matching DuckLake extension must be available to DuckDB, including offline.
 
+The [read-only CLI](../README.md#read-training-summaries-as-json) takes an
+explicit source root. Without a project config it uses only that root's
+default catalog and data, never another store selected by user settings.
+With a project config, the usual per-key configuration rules apply.
+
 A writer can create a store. A Reader opens an existing catalog read-only and
 does not initialize or repair it. Both check `format_version = 5`, which is
 distinct from the configuration schema version. Missing or older store markers
@@ -70,7 +75,7 @@ comes from the greatest persisted Step, not from the lost process's queue.
 
 ## Reading
 
-The Rust Reader handles discovery, [curves and summaries](comparison-semantics.md).
+The Rust Reader handles discovery, [raw observations, curves and summaries](comparison-semantics.md).
 The Viewer reads on background workers and ignores results that have been
 superseded. Neither the Viewer nor Python owns SQL, file selection or store
 recovery. Moving or backing up a store requires its catalog **and** data;

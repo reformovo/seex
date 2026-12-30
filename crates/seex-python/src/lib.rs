@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod read;
 mod sdk;
 
 use pyo3::prelude::*;
@@ -30,5 +31,7 @@ fn _seex(m: &Bound<'_, PyModule>) -> PyResult<()> {
     add_exception!(InvalidConfigurationError);
     add_exception!(StorageError);
     m.add_function(wrap_pyfunction!(sdk::run::start_run, m)?)?;
+    m.add_function(wrap_pyfunction!(read::snapshot, m)?)?;
+    m.add_function(wrap_pyfunction!(read::points, m)?)?;
     Ok(())
 }

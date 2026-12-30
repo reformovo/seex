@@ -3,8 +3,9 @@
 ## Status
 
 Historical. The [current SDK](../crate-boundaries.md) exposes the Rust Reader.
-The Python package writes Runs and its CLI launches the Viewer; it no longer
-provides the headless query and export commands described below.
+The CLI provides JSON discovery and summaries via [`seex read`](../../README.md#read-training-summaries-as-json)
+and raw observations via [`seex points`](../../README.md#read-raw-observations-as-json),
+not the Python read API or exports described below.
 
 PulseOn 0.1.0a5 establishes a shared headless read surface for trainers and
 agents: the typed Python SDK supports discovery and Arrow-compatible bulk

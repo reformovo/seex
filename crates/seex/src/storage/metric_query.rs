@@ -1,4 +1,4 @@
-use duckdb::{Connection, params};
+use duckdb::{Connection, params, types::Value};
 
 use crate::model::metric::{MetricAggregate, MetricKey, MetricPoint, Step};
 use crate::model::run::{RunId, RunStatus};
@@ -19,6 +19,42 @@ pub struct ProjectMetricReader<'connection> {
 impl<'connection> ProjectMetricReader<'connection> {
     pub const fn new(connection: &'connection Connection) -> Self {
         Self { connection }
+    }
+
+    /// Read all requested keys in one DuckLake query, including inline and non-finite rows.
+    pub fn observations(
+        &self,
+        run_id: &RunId,
+        keys: &[MetricKey],
+        start: Option<Step>,
+        end: Option<Step>,
+    ) -> Result<Vec<MetricPoint>, StorageError> {
+        let keys = Value::List(
+            keys.iter()
+                .map(|k| Value::Text(k.as_str().into()))
+                .collect(),
+        );
+        let mut statement = self.connection.prepare(
+            "SELECT metric_key, step, epoch_ms(timestamp), value_f64, epoch_ms(ingested_at)
+             FROM dl.metric_points WHERE run_id = ? AND list_contains(?, metric_key)
+               AND (? IS NULL OR step >= ?) AND (? IS NULL OR step < ?)
+             ORDER BY step",
+        )?;
+        let start = start.map(Step::value);
+        let end = end.map(Step::value);
+        let mut rows = statement.query(params![run_id.as_str(), keys, start, start, end, end])?;
+        let mut points = Vec::new();
+        while let Some(row) = rows.next()? {
+            points.push(MetricPoint {
+                run_id: run_id.clone(),
+                metric_key: MetricKey::from_string(row.get::<_, String>(0)?),
+                step: Step::new(row.get(1)?),
+                timestamp: timestamp_from_millis("timestamp", row.get(2)?)?,
+                value_f64: row.get(3)?,
+                ingested_at: timestamp_from_millis("ingested_at", row.get(4)?)?,
+            });
+        }
+        Ok(points)
     }
 
     /// Select real observations in the half-open Step range, up to the caller's bound.
