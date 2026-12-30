@@ -104,16 +104,21 @@ function replay() {
   const eight = seven.toSpliced(6, 0, point(5, 92));
   function check(name, {score, start, end}, expected) {
     assert.deepEqual([score, start, end], expected, name);
-    console.log(name, '→', score, 'Step', start, '–', end);
+    console.log(name, '→', score, start === null ? 'no interval' : `Step ${start}–${end}`);
   }
   check('Initial', analyze(points, 93, 6), [1, 1, 1]);
   check('Saved settings', analyze(points, 91, 5), [2, 1, 2]);
   check('New rule', revised(points, 91, 5), [4, 1, 5]);
   check('Through 6', revised(points, 91, 6), [5, 1, 6]);
   check('Backfill before reopen', revised(seven, 91, 5), [2, 1, 2]);
+  const updated = points.slice(0, 5).toSpliced(2, 0, point(2, 91));
+  assert.equal(updated.length, 6);
+  check('Same input, original rule', analyze(updated, 91, 5), [2, 4, 5]);
+  check('Same input, revised rule', revised(updated, 91, 5), [2, 4, 5]);
   check('Copied evidence', revised(seven, 91, 6), [3, 4, 6]);
   check('Reread', revised(eight, 91, 6), [2, 1, 2]);
   const overlap = [91, 90, 91, 90, 91, 91].map((v, i) => point(i + 1, v));
+  check('Before allowing one low', analyze(overlap, 91, 6), [2, 5, 6]);
   check('Overlapping intervals', revised(overlap, 91, 6), [3, 3, 6]);
   for (const [raw, reason] of [
     [points.toSpliced(2, 1), '缺测'],
@@ -144,4 +149,39 @@ function replay() {
     assert.deepEqual([score, start, end], best, JSON.stringify(slots));
   }
   console.log('Checked', samples.length ** 6, 'synthetic six-step sequences');
+
+  // Second experiment. Check the observed answers independently of either Agent:
+  // a drop is too large if ANY earlier point in the interval exceeds a later one by > 2.
+  const series = values => values.map((value, i) => point(i + 1, value));
+  const f1 = series([94, 92, 91, 93, 92, 95]);
+  const backfilled = f1.toSpliced(3, 0, point(3, 99));
+  check('F1, original rule', analyze(f1, 90, 5), [5, 1, 5]);
+  check('F1, limited drawdown', drawdown(f1, 5), [4, 2, 5]);
+  check('F1, through 6', drawdown(f1, 6), [5, 2, 6]);
+  check('F1, repeated Step', drawdown(backfilled, 6), [3, 4, 6]);
+  check('F1, earliest tie', drawdown(backfilled, 5), [2, 1, 2]);
+  check('F1, net gain tie', drawdown(backfilled, 5, true), [2, 4, 5]);
+  const counterexample = series([96, 95, 93, 94]);
+  check('F1, example before revision', analyze(counterexample, 90, 4), [4, 1, 4]);
+  check('F1, overlapping starts', drawdown(counterexample, 4), [3, 2, 4]);
+  check('F1, original boundary', analyze(series([92, 90]), 90, 2), [2, 1, 2]);
+  check('F1, exactly two points', drawdown(series([92, 90]), 2), [2, 1, 2]);
+  check('F1, equal gains', drawdown(series([93, 95, 89, 91, 93]), 5, true), [2, 1, 2]);
+  check('F1, below threshold', drawdown(series([85, 88, 89]), 3), [0, null, null]);
+}
+
+function drawdown(points, through, preferGain = false) {
+  const {rows} = analyze(points, 90, through);
+  const eligible = [];
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i; j < rows.length; j++) {
+      const span = rows.slice(i, j + 1);
+      if (span.some(p => p.reason !== null || p.value < 90)) continue;
+      if (span.some(a => span.some(b => a.step < b.step && a.value - b.value > 2))) continue;
+      const gain = preferGain ? rows[j].value - rows[i].value : 0;
+      eligible.push({score: span.length, start: i + 1, end: j + 1, gain});
+    }
+  }
+  eligible.sort((a, b) => b.score - a.score || b.gain - a.gain || a.start - b.start);
+  return eligible[0] ?? {score: 0, start: null, end: null};
 }
