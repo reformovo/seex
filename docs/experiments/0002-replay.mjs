@@ -1,6 +1,5 @@
 // Spec 0001 experiment. Replay uses strings only. Never run a submitted function.
 import assert from 'node:assert/strict';
-import { pathToFileURL } from 'node:url';
 
 // The host issues this request. A client can only submit text, never review or confirm.
 export function request(client, id, target, read) {
@@ -49,7 +48,8 @@ export function request(client, id, target, read) {
   };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+assert.equal(typeof import.meta.main, 'boolean', 'Use Node.js with import.meta.main (tested on 24.11.0)');
+if (import.meta.main) {
   assert.equal(process.argv.length, 2, 'Expected no arguments');
   const record = {target: 'w-demo/t17', rev: 2, through: 5, threshold: 91};
   const target = 'w-demo/t17@2', base = JSON.stringify(record);

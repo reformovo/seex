@@ -44,8 +44,9 @@ macOS 上用 `sandbox-exec` 禁止三个测试进程及后代写仓库、读两�
 
 ## 如何复核接收逻辑
 
-在仓库根目录用 Node 24 运行 `node docs/experiments/0002-replay.mjs`。[脚本](0002-replay.mjs)
-包含临时宿主使用的接收逻辑和合成断言，不加载外部提案，不重演客户端、权限、传输或浏览器。
+在仓库根目录运行 `node docs/experiments/0002-replay.mjs`（需要支持 `import.meta.main` 的 Node，
+本次为 24.11.0）。应看到 `byte equality OK` 和 `blocked at all three stages` 两项，静默退出不算通过。
+[脚本](0002-replay.mjs)只复测宿主接收逻辑，不加载外部提案，不重演客户端、权限、传输或浏览器。
 
 - 另用合成文本经适配器和宿主测试中文、表情、CRLF、制表符、行尾空格和无末尾换行。
   同稿重送只保留一份，不接受同请求换稿、错通道、错目标或缺标记。只检查实验约定的结构
